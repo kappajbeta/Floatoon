@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>emitterType</key>
+	<string>Point</string>
+	<key>particleTexture</key>
+	<string></string>
+	<key>particleBirthRate</key>
+	<real>300</real>
+	<key>particleLifetime</key>
+	<real>0.6</real>
+	<key>particleLifetimeRange</key>
+	<real>0.2</real>
+	<key>particlePositionRange</key>
+	<dict>
+		<key>x</key>
+		<real>10</real>
+		<key>y</key>
+		<real>10</real>
+	</dict>
+	<key>particleSpeed</key>
+	<real>200</real>
+	<key>particleSpeedRange</key>
+	<real>80</real>
+	<key>particleAlpha</key>
+	<real>1</real>
+	<key>particleAlphaRange</key>
+	<real>0.2</real>
+	<key>particleAlphaSpeed</key>
+	<real>-1.8</real>
+	<key>particleScale</key>
+	<real>0.05</real>
+	<key>particleScaleRange</key>
+	<real>0.03</real>
+	<key>particleScaleSpeed</key>
+	<real>-0.1</real>
+	<key>particleColor</key>
+	<string>#FFFFFFFF</string>
+	<key>emissionAngle</key>
+	<real>0</real>
+	<key>emissionAngleRange</key>
+	<real>6.283185307179586</real>
+	<key>yAcceleration</key>
+	<real>-50</real>
+	<key>xAcceleration</key>
+	<real>0</real>
+</dict>
+</plist>
