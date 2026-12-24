@@ -8,7 +8,7 @@ final class MainScene: SKScene {
     private enum Cue: String, CaseIterable {
         case warning = "Warning-A", pop = "Pop", frenzy = "Frenzy"
         case life = "Life", unlock = "Unlock", record = "Record", gameOver = "GameOver"
-        case celebration = "Celebration"
+        case celebration = "Celebration", survival = "Survival", perfectFrenzy = "PerfectFrenzy"
     }
     private var players: [Cue: AVAudioPlayer] = [:]
 
@@ -17,7 +17,7 @@ final class MainScene: SKScene {
         for cue in Cue.allCases {
             guard let url = Bundle.main.url(forResource: cue.rawValue, withExtension: "wav"),
                   let player = try? AVAudioPlayer(contentsOf: url) else { continue }
-            player.volume = cue == .record ? 1 : 0.65
+            player.volume = 0.65
             player.prepareToPlay()
             players[cue] = player
         }
@@ -51,6 +51,7 @@ final class MainScene: SKScene {
         didSet {
             lastTime = nil
             if !gameplayActive { players.values.forEach { $0.stop() } }
+            if !gameplayActive { removeAction(forKey: "popHapticTail") }
             isPaused = !gameplayActive
             if gameplayActive { view?.isPaused = false }
         }
@@ -312,21 +313,20 @@ final class MainScene: SKScene {
             return offsets[max(0, min(index, offsets.count - 1))]
         }
 
-        // Derive speed from level flight so repeated turns never stack the boost.
-        static func velocity(at heading: CGFloat, baseSpeed: CGFloat, divingBoost: Bool = true) -> CGVector {
-            let y = sin(heading)
-            let speed = baseSpeed * (divingBoost && y < -1e-8 ? 1.10 : 1)
-            return CGVector(dx: speed * cos(heading), dy: speed * y)
+        // Store the unboosted path so a dive can start or end mid-bank.
+        static func velocity(at heading: CGFloat, baseSpeed: CGFloat) -> CGVector {
+            CGVector(dx: baseSpeed * cos(heading), dy: baseSpeed * sin(heading))
         }
 
         init(age: CGFloat, velocity: CGVector, baseSpeed: CGFloat, from p: CGPoint, to target: CGPoint,
-             divingBoost: Bool = true) {
+             isEagle: Bool = true) {
             start = age
             let heading = atan2(velocity.dy, velocity.dx)
             let dx = target.x - p.x, dy = target.y - p.y
             let delta = atan2(dy, dx) - heading
             var sweep = atan2(sin(delta), cos(delta))
-            let steps = Int(((0.28 + 0.30 * abs(sweep) / .pi) / Flight.dt).rounded())
+            let duration = isEagle ? 0.36 + 0.50 * abs(sweep) / .pi : 0.28 + 0.30 * abs(sweep) / .pi
+            let steps = Int((duration / Flight.dt).rounded())
             var path = [CGPoint.zero]
             // Compensate for travel during the bank, using only the balloon
             // position captured at the scheduled correction.
@@ -337,19 +337,26 @@ final class MainScene: SKScene {
                 for i in 0..<steps {
                     let t = (CGFloat(i) + 0.5) / CGFloat(steps)
                     let angle = heading + sweep * t * t * (3 - 2 * t)
-                    let v = Self.velocity(at: angle, baseSpeed: baseSpeed, divingBoost: divingBoost)
+                    let v = Self.velocity(at: angle, baseSpeed: baseSpeed)
                     point.x += v.dx * Flight.dt
                     point.y += v.dy * Flight.dt
                     path.append(point)
                 }
                 // A nearby target can be inside the turn. Avoid looping to
                 // compensate for a point already crossed during the bank.
-                if pass == 3 || (!divingBoost && hypot(dx, dy) < baseSpeed * Flight.dt * CGFloat(steps)) { break }
+                if pass == 3 || hypot(dx, dy) < baseSpeed * duration { break }
                 let error = atan2(dy - point.y, dx - point.x) - (heading + sweep)
-                sweep += atan2(sin(error), cos(error))
+                let correction = atan2(sin(error), cos(error))
+                // Never chase a target around an entire loop or reverse the bank.
+                if isEagle {
+                    let direction: CGFloat = sweep < 0 ? -1 : 1
+                    sweep = direction * min(.pi, max(0, direction * (sweep + correction)))
+                } else {
+                    sweep += correction
+                }
             }
             offsets = path
-            exitVelocity = Self.velocity(at: heading + sweep, baseSpeed: baseSpeed, divingBoost: divingBoost)
+            exitVelocity = Self.velocity(at: heading + sweep, baseSpeed: baseSpeed)
         }
     }
 
@@ -358,6 +365,20 @@ final class MainScene: SKScene {
         var velocity: CGVector
         var nextTurn: Double = 1
         var batTurned: Bool?
+        var eagleDiving: Bool?
+        static let diveSlope = tan(CGFloat.pi / 9)
+        var speedFactor: CGFloat { eagleDiving == true ? 1.10 * 1.05 : 1 }
+
+        func shouldDive(from p: CGPoint, toward target: CGPoint, age: CGFloat) -> Bool {
+            let drop = p.y - target.y
+            guard drop > 0, abs(target.x - p.x) <= drop * Self.diveSlope else { return false }
+            var v = velocity
+            if let bank {
+                let a = bank.offset(at: age), b = bank.offset(at: age + Flight.dt)
+                v = CGVector(dx: b.x - a.x, dy: b.y - a.y)
+            }
+            return v.dy < 0 && abs(v.dx) <= -v.dy * Self.diveSlope
+        }
         var trail: [CGPoint] = []
         var nextSample = 0.0
     }
@@ -418,7 +439,7 @@ final class MainScene: SKScene {
                 var v = CGVector(dx: span / duration, dy: slope * distance / duration)
                 if type == .eagle {
                     v = BankedTurn.velocity(at: atan2(v.dy, v.dx), baseSpeed: speed)
-                    poseEagle(node, age: 0, descending: v.dy < 0)
+                    poseEagle(node, age: 0, velocity: v)
                 }
                 shot.guidance = Guidance(velocity: v, nextTurn: type == .homing ? 0.45 : 1)
             }
@@ -488,7 +509,7 @@ final class MainScene: SKScene {
         let target = flight.point
         if let bank = guide.bank, shot.age >= bank.end { guide.bank = nil }
         if type == .eagle {
-            if shot.age >= guide.nextTurn {
+            if guide.nextTurn == 1 && shot.age >= guide.nextTurn {
                 let original = guide.velocity
                 let bank = BankedTurn(age: shot.age, velocity: guide.velocity,
                                      baseSpeed: type.speed(for: size.width + 80), from: p, to: target)
@@ -499,7 +520,15 @@ final class MainScene: SKScene {
                     guide.bank = nil
                     guide.velocity = original
                 }
-                guide.nextTurn = guide.nextTurn == 1 ? 2 : shot.duration + 1
+                guide.nextTurn = shot.duration + 1
+            }
+            let diving = guide.shouldDive(from: p, toward: target, age: shot.age)
+            if diving && guide.eagleDiving != true {
+                guide.eagleDiving = true
+                shot.guidance = guide
+                if !hasClearPath(shot) { guide.eagleDiving = false }
+            } else {
+                guide.eagleDiving = diving
             }
             shot.guidance = guide
             return
@@ -518,7 +547,7 @@ final class MainScene: SKScene {
                 let field = CGRect(origin: .zero, size: size)
                 if field.contains(p) && (beyond >= 65 || !field.contains(ahead)) {
                     let turn = BankedTurn(age: shot.age, velocity: v, baseSpeed: speed,
-                                          from: p, to: target, divingBoost: false)
+                                          from: p, to: target, isEagle: false)
                     var redirected = guide
                     redirected.bank = turn
                     redirected.velocity = turn.exitVelocity
@@ -678,9 +707,10 @@ final class MainScene: SKScene {
             if let guidance {
                 if let bank = guidance.bank {
                     let a = bank.offset(at: age), b = bank.offset(at: time)
-                    return CGPoint(x: node.position.x + (b.x - a.x), y: node.position.y + (b.y - a.y))
+                    return CGPoint(x: node.position.x + (b.x - a.x) * guidance.speedFactor,
+                                   y: node.position.y + (b.y - a.y) * guidance.speedFactor)
                 }
-                let dt = time - age
+                let dt = (time - age) * guidance.speedFactor
                 return CGPoint(x: node.position.x + guidance.velocity.dx * dt,
                                y: node.position.y + guidance.velocity.dy * dt)
             }
@@ -837,14 +867,13 @@ final class MainScene: SKScene {
             seconds = whole
         }
 
+        func nextMultiplier(at elapsed: TimeInterval) -> Int {
+            guard let combo, elapsed < combo.lastMiss + 5 else { return 1 }
+            return min(3, combo.multiplier + 1)
+        }
+
         mutating func nearMiss(at elapsed: TimeInterval, stage: Pacing.Stage, special: Special? = nil) {
-            // Gameplay time excludes pauses and survives a saved-round restore.
-            let multiplier: Int
-            if let combo, elapsed < combo.lastMiss + 5 {
-                multiplier = min(3, combo.multiplier + 1)
-            } else {
-                multiplier = 1
-            }
+            let multiplier = nextMultiplier(at: elapsed)
             combo = NearMissCombo(lastMiss: elapsed, multiplier: multiplier)
             // Credit the difference if this pass already earned the base dodge.
             if let special {
@@ -984,7 +1013,7 @@ final class MainScene: SKScene {
                 progress.perfectFrenzies += 1
                 if progress.perfectFrenzies == 2 { onAchievement?(.doublePerfect) }
                 score.points += 250
-                sound(.celebration)
+                sound(.perfectFrenzy)
                 milestone.notificationOccurred(.success)
                 score.bonusUntil = boundary + 2
             }
@@ -1190,8 +1219,13 @@ final class MainScene: SKScene {
             node.zRotation = saved.rotation
             let facing = (rotation.active?.type == .eagle || rotation.active?.type == .bat) ? saved.span : (saved.guidance?.velocity.dx ?? saved.span)
             node.xScale = rotation.active?.type == .drone || facing >= 0 ? 1 : -1
-            if rotation.active?.type == .eagle {
-                poseEagle(node, age: saved.age, descending: sin(saved.rotation) * node.xScale < 0)
+            if rotation.active?.type == .eagle, let guide = saved.guidance {
+                var v = guide.velocity
+                if let bank = guide.bank {
+                    let a = bank.offset(at: saved.age - Flight.dt), b = bank.offset(at: saved.age)
+                    if a != b { v = CGVector(dx: b.x - a.x, dy: b.y - a.y) }
+                }
+                poseEagle(node, age: saved.age, velocity: v, bank: guide.bank, diving: guide.eagleDiving == true)
             }
             node.zPosition = 2
             var restored = Shot(kind: saved.kind, node: node, color: saved.color, target: saved.target,
@@ -1417,6 +1451,15 @@ final class MainScene: SKScene {
             !UIAccessibility.isReduceMotionEnabled
         announcement.position.x = shakes ? 2.5 * sin(CACurrentMediaTime() * 2 * .pi * 12) : 0
         let combo = elapsed < nearMissUntil ? score.combo : nil
+        // Start on approach. Only a confirmed pass earns points and a banner.
+        let approaching = elapsed >= (rotation.active?.safeUntil ?? 0) &&
+            shots.contains { $0.nearMiss && $0.awarded != .nearMiss }
+        let level = approaching ? score.nextMultiplier(at: elapsed) : combo?.multiplier
+        if let level, gameplayActive, phase == .flying, elapsed - lastPassFeedback >= 0.14 {
+            lastPassFeedback = elapsed
+            passImpact.impactOccurred(intensity: 1.2 * (0.25 + 0.1 * CGFloat(level)))
+            if approaching || elapsed + 0.14 < nearMissUntil { passImpact.prepare() }
+        }
         let activity = combo.map { GameplayNotice.nearMiss($0.multiplier, points: $0.points) }
         showAnnouncement(activity, on: nearMissLabel, y: primary == nil ? 0 : 52,
                          refresh: combo?.lastMiss != lastMissShown)
@@ -1431,7 +1474,7 @@ final class MainScene: SKScene {
         // survival points. Keep the brief notification window for the milestone.
         let milestone = elapsed >= nextLifeAt && (lives.count < 3 || Special(rawValue: Int(elapsed / 300)) != nil)
         if earned > 0 && !milestone {
-            pendingRewards.append((GameplayNotice(.reward, "30s survived", "timer", "+\(earned)"), .celebration))
+            pendingRewards.append((GameplayNotice(.reward, "30s survived", "timer", "+\(earned)"), .survival))
         }
     }
 
@@ -1591,22 +1634,81 @@ final class MainScene: SKScene {
     func balloonHit(at point: CGPoint) -> CGPoint? {
         guard gameplayActive, phase == .ready || phase == .flying, !balloon.isHidden,
               balloon.parent != nil else { return nil }
-        let offset = balloon.convert(point, from: self)
+        let offset = CGPoint(x: point.x - balloon.position.x, y: point.y - balloon.position.y)
         return hypot(offset.x / (Flight.rx + 7), offset.y / (Flight.ry + 7)) <= 1 ? offset : nil
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first, let offset = balloonHit(at: touch.location(in: self)) else { return }
         tapImpact.impactOccurred(intensity: 0.32)
-        if !UIAccessibility.isReduceMotionEnabled,
-           let body = balloon.childNode(withName: "body") {
-            let compress = SKAction.group([.scaleX(to: 1.045, duration: 0.055),
-                                            .scaleY(to: 0.95, duration: 0.055)])
-            let recover = SKAction.scale(to: 1, duration: 0.16)
-            recover.timingMode = .easeOut
-            body.run(.sequence([compress, recover]), withKey: "tap")
-        }
+        deformBalloon(contact: offset)
         launchBalloon(offset: offset)
+    }
+
+    // Work in scene points so a diagonal tap follows the finger on the oval.
+    private func deformBalloon(contact: CGPoint, impactSpeed: CGFloat? = nil) {
+        guard !UIAccessibility.isReduceMotionEnabled,
+              let body = balloon.childNode(withName: "body") as? SKSpriteNode,
+              let thread = balloon.childNode(withName: "thread") else { return }
+        let length = hypot(contact.x, contact.y)
+        let nx = impactSpeed == nil && length < 2 ? 0 : contact.x / length
+        let ny = impactSpeed == nil && length < 2 ? -1 : contact.y / length
+        let radius = 1 / hypot(nx / Flight.rx, ny / Flight.ry)
+        let depth = impactSpeed.map { 5 + 7 * min(1, $0 / Flight.tapSpeed) } ?? 11
+        func displacement(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            let along = x * nx + y * ny
+            let across = y * nx - x * ny
+            let axial: CGFloat
+            if impactSpeed != nil {
+                // Flatten the cap, keeping a little curvature at the contact face.
+                axial = -0.88 * max(0, along - radius + depth)
+            } else {
+                let distance = (along - radius) * (along - radius) + across * across
+                axial = -depth * exp(-distance / 350)
+            }
+            let bulge = depth * 0.14 * min(1, max(0, -along / radius))
+            let lateral = depth * 0.19 * across / 32
+            return CGPoint(x: (axial - bulge) * nx - lateral * ny,
+                           y: (axial - bulge) * ny + lateral * nx)
+        }
+
+        let columns = 16, rows = 20
+        let grid = SKWarpGeometryGrid(columns: columns, rows: rows)
+        let width = body.size.width, height = body.size.height
+        var rest = [SIMD2<Float>](), delta = [SIMD2<Float>]()
+        for row in 0...rows {
+            for column in 0...columns {
+                let u = CGFloat(column) / CGFloat(columns)
+                let v = CGFloat(row) / CGFloat(rows)
+                let offset = displacement((u - 0.5) * width, (v - 0.5) * height + body.position.y)
+                rest.append(SIMD2(Float(u), Float(v)))
+                delta.append(SIMD2(Float(offset.x / width), Float(offset.y / height)))
+            }
+        }
+        let knot = displacement(0, -39)
+        func frame(_ amount: CGFloat) -> SKWarpGeometryGrid {
+            grid.replacingByDestinationPositions(positions: rest.indices.map { rest[$0] + delta[$0] * Float(amount) })
+        }
+        let initial: CGFloat = impactSpeed == nil ? 0 : 0.7
+        body.warpGeometry = frame(initial)
+        thread.position = CGPoint(x: knot.x * initial, y: knot.y * initial)
+        var warps = [SKAction](), moves = [SKAction]()
+        for (amount, duration): (CGFloat, TimeInterval) in [(1, impactSpeed == nil ? 0.075 : 0.04),
+                                                            (1, 0.04), (-0.19, 0.13), (0, 0.15)] {
+            guard let warp = SKAction.warp(to: frame(amount), duration: duration) else {
+                body.warpGeometry = nil
+                thread.position = .zero
+                return
+            }
+            let follow = SKAction.move(to: CGPoint(x: knot.x * amount, y: knot.y * amount), duration: duration)
+            warp.timingMode = .easeInEaseOut
+            follow.timingMode = .easeInEaseOut
+            warps.append(warp)
+            moves.append(follow)
+        }
+        warps.append(.run { [weak body] in body?.warpGeometry = nil })
+        body.run(.sequence(warps), withKey: "deformation")
+        thread.run(.sequence(moves), withKey: "deformation")
     }
 
     func playAgain() {
@@ -1646,7 +1748,13 @@ final class MainScene: SKScene {
         while remainder >= Flight.dt && phase == .flying {
             remainder -= Flight.dt
             let previousBalloon = flight.point
+            let incoming = flight.velocity
             let alive = flight.step(size)
+            if incoming.dx * flight.velocity.dx < 0 {
+                deformBalloon(contact: CGPoint(x: incoming.dx < 0 ? -1 : 1, y: 0), impactSpeed: abs(incoming.dx))
+            } else if incoming.dy > 0 && flight.velocity.dy < 0 && flight.point.y == size.height - Flight.ry {
+                deformBalloon(contact: CGPoint(x: 0, y: 1), impactSpeed: incoming.dy)
+            }
             balloon.position = flight.point
             if !alive {
                 pop()
@@ -1673,15 +1781,10 @@ final class MainScene: SKScene {
         }
         if shot.nearMiss && shot.awarded == .dodge {
             shot.awarded = .nearMiss
+            sound(.perfectFrenzy)
             score.nearMiss(at: elapsedTime(), stage: pacing.stage, special: rotation.active?.type)
             let earned = Int(score.points - before)
             score.combo?.points = earned
-            let now = elapsedTime()
-            if now - lastPassFeedback >= 0.12 {
-                lastPassFeedback = now
-                let level = CGFloat(score.combo?.multiplier ?? 1)
-                passImpact.impactOccurred(intensity: 0.2 + 0.2 * level)
-            }
             progress.bestCombo = max(progress.bestCombo ?? 0, score.combo?.multiplier ?? 1)
             progress.closeCalls += 1
             if progress.closeCalls == 3 { onAchievement?(.closeCalls) }
@@ -1707,13 +1810,8 @@ final class MainScene: SKScene {
                 shot.node.xScale = 1
                 shot.node.zRotation = 0
             } else if rotation.active?.type == .eagle {
-                // During a bank the planned exit velocity can point uphill while still diving.
-                poseEagle(shot.node, age: shot.age, descending: point.y < previousPoint.y)
-                // Keep the launch-side mirror stable while rotating through vertical.
-                let sign: CGFloat = shot.span >= 0 ? 1 : -1
-                shot.node.xScale = sign
-                shot.node.zRotation = atan2((point.y - previousPoint.y) * sign,
-                                            (point.x - previousPoint.x) * sign)
+                let motion = CGVector(dx: point.x - previousPoint.x, dy: point.y - previousPoint.y)
+                poseEagle(shot.node, age: shot.age, velocity: motion, bank: shot.guidance?.bank, diving: shot.guidance?.eagleDiving == true)
             } else if rotation.active?.type == .bat {
                 // The bat faces the player. Lean with the actual flight path
                 // without flipping its silhouette at the midpoint of a U-turn.
@@ -1742,6 +1840,7 @@ final class MainScene: SKScene {
                 return
             }
             if !shot.nearMiss && hypot(dx / (hitX + 50), dy / (hitY + 50)) <= 1 {
+                if !shot.dodged { passImpact.prepare(); popImpact.prepare() }
                 shot.dodged = true
                 shot.nearMiss = hypot(dx / (hitX + 15), dy / (hitY + 15)) <= 1
             }
@@ -2012,13 +2111,16 @@ final class MainScene: SKScene {
         body.addChild(eye)
     }
 
-    private func poseEagle(_ node: SKNode, age: CGFloat, descending: Bool = false) {
-        // One deliberate stroke every 2.4 seconds, with a tuck before each turn.
-        let phase = (age - 2.65).truncatingRemainder(dividingBy: 2.4)
+    private func poseEagle(_ node: SKNode, age: CGFloat, velocity: CGVector, bank: BankedTurn? = nil, diving: Bool = false) {
+        // Face the actual direction of travel, including after a reversal.
+        let sign: CGFloat = velocity.dx < 0 ? -1 : 1
+        node.xScale = sign
+        node.zRotation = atan2(velocity.dy * sign, abs(velocity.dx))
+        let phase = (age + 2.15).truncatingRemainder(dividingBy: 2.4)
         let stroke = phase > 0 && phase < 0.8 ? (1 - cos(phase * 2 * .pi / 0.8)) / 2 : 0
-        let untilTurn = (age < 1.5 ? 1.0 : 2.0) - age
-        let tuck = max(0, min(1, min((0.35 - untilTurn) / 0.18, (0.22 + untilTurn) / 0.22)))
-        let sweep = descending ? 0.78 : 0.45 * stroke + 0.72 * tuck
+        let progress = bank.map { max(0, min(1, (age - $0.start) / ($0.end - $0.start))) } ?? 0
+        let tuck = 0.60 * sin(.pi * progress)
+        let sweep = diving ? 0.78 : max(0.45 * stroke, tuck)
         let body = node.children.first
         let near = body?.childNode(withName: "nearWing")
         let far = body?.childNode(withName: "farWing")
@@ -2037,7 +2139,6 @@ final class MainScene: SKScene {
         root.addChild(node)
         if special == .eagle {
             drawEagle(in: node)
-            poseEagle(root, age: 0)
             return root
         }
         @discardableResult
@@ -2115,8 +2216,20 @@ final class MainScene: SKScene {
 
     private func pop() {
         guard phase == .flying, let icon = lives.popLast() else { return }
+        // The initial impact is at or near the UIKit ceiling. Reinforce it
+        // with a brief tail during the pop animation.
+        let strength: CGFloat = lives.isEmpty ? 1 : 0.90
+        popImpact.impactOccurred(intensity: strength)
+        popImpact.prepare()
+        run(.sequence([.wait(forDuration: 0.045), .run { [weak self] in
+            guard let self, gameplayActive, phase == .popping else { return }
+            popImpact.impactOccurred(intensity: strength * 0.20)
+        }]), withKey: "popHapticTail")
+        for child in balloon.children { child.removeAction(forKey: "deformation") }
+        (balloon.childNode(withName: "body") as? SKSpriteNode)?.warpGeometry = nil
+        balloon.childNode(withName: "thread")?.position = .zero
+        balloon.setScale(1)
         sound(.pop)
-        popImpact.impactOccurred(intensity: lives.isEmpty ? 1 : 0.75)
         cancelFrenzy(at: elapsedTime())
         score.combo = nil
         progress.dodgedThisLife.removeAll()
