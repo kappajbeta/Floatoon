@@ -54,7 +54,7 @@ private struct FloatoonSplash: View {
                 Text("n").opacity(lettersVisible ? 1 : 0)
             }
             .fixedSize()
-            .font(.system(size: em, weight: .heavy, design: .rounded))
+            .font(.system(size: em, weight: .semibold, design: .rounded))
             .foregroundStyle(ink)
             .position(x: size.width / 2, y: size.height / 2)
             .accessibilityElement(children: .ignore)

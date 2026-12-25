@@ -1,4 +1,5 @@
 import SwiftUI
+import StoreKit
 import Combine
 import GameKit
 import SpriteKit
@@ -78,6 +79,7 @@ enum FloatoonArt {
     static func ink(_ dark: Bool) -> UIColor { ui(dark ? 0xF3EFE7 : 0x202D51) }
     static func surface(_ dark: Bool) -> UIColor { ui(dark ? 0x344860 : 0xFFF9E9) }
     static func indigo(_ dark: Bool) -> UIColor { ui(dark ? 0x858BE4 : 0x384582) }
+    static let boostOrange = ui(0xF2A15F)
     static func coral(_ dark: Bool) -> UIColor { ui(dark ? 0xFA7768 : 0xD85745) }
 }
 
@@ -126,6 +128,8 @@ struct GameAnnouncement: View {
             Group {
                 if notice.symbol == GameplayNotice.homingIcon {
                     HomingRocketIcon()
+                } else if notice.symbol == MainScene.Power.feather.symbol {
+                    Image(uiImage: MainScene.Power.plume).resizable().frame(width: 20, height: 20)
                 } else {
                     Image(systemName: notice.symbol)
                         .font(.system(size: 15, weight: .bold))
@@ -196,8 +200,10 @@ final class GameTimer: ObservableObject {
         resume()
     }
 
+    var holdingForDrone = false
+
     func resume() {
-        guard playing, startTime == nil else { return }
+        guard !holdingForDrone, playing, startTime == nil else { return }
         startTime = ProcessInfo.processInfo.systemUptime - elapsed
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self, let startTime = self.startTime else { return }
@@ -218,6 +224,7 @@ final class GameTimer: ObservableObject {
     }
 
     func reset() {
+        holdingForDrone = false
         stop()
         results = nil
         bestTime = practice ? 0 : UserDefaults.standard.integer(forKey: MainScene.Results.timeKey)
@@ -229,28 +236,56 @@ struct ContentView: View {
     // Temporary test controls. Each tap creates a fresh, isolated round.
     private struct Trial: Identifiable {
         let id = UUID()
-        let type: MainScene.Special
+        var type: MainScene.Special? = nil
+        var power: MainScene.Power? = nil
     }
 
     @State private var trial: Trial?
+    @State private var showTests = false
+    @State private var verifiedBeta = false
+
+    private var testVisibility: Binding<Bool>? {
+        #if DEBUG
+        return $showTests
+        #else
+        return verifiedBeta ? $showTests : nil
+        #endif
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
-            PlayView(practice: nil, covered: trial != nil, controls: controls)
+            PlayView(practice: nil, powerTest: nil, covered: trial != nil, testVisibility: testVisibility, controls: controls)
                 .allowsHitTesting(trial == nil)
                 .accessibilityHidden(trial != nil)
-            if let trial {
-                PlayView(practice: trial.type, covered: false, controls: controls)
+            if testVisibility != nil, let trial {
+                PlayView(practice: trial.type, powerTest: trial.power, covered: false, testVisibility: testVisibility, controls: controls)
                     .id(trial.id)
             }
         }
+        #if !DEBUG
+        .task {
+            // A distributed build starts with testing disabled. Only a verified
+            // sandbox transaction for this app enables the TestFlight controls.
+            guard let result = try? await AppTransaction.shared,
+                  case .verified(let app) = result,
+                  app.bundleID == Bundle.main.bundleIdentifier,
+                  app.environment == .sandbox else { return }
+            verifiedBeta = true
+        }
+        #endif
+    }
+
+    private func selectTrial(_ selection: Trial?) {
+        showTests = false
+        trial = selection
     }
 
     private var controls: some View {
+        VStack(spacing: 0) {
         HStack(spacing: 4) {
             ForEach(MainScene.Special.allCases, id: \.rawValue) { type in
                 Button {
-                    trial = Trial(type: type)
+                    selectTrial(Trial(type: type))
                 } label: {
                     Text(["Plane", "Rocket", "Bat", "Eagle", "Drone"][type.rawValue - 1])
                         .lineLimit(1)
@@ -264,7 +299,7 @@ struct ContentView: View {
                 .accessibilityLabel("Test " + type.title.lowercased())
             }
             if trial != nil {
-                Button { trial = nil } label: {
+                Button { selectTrial(nil) } label: {
                     Image(systemName: "xmark")
                         .foregroundStyle(.white)
                         .frame(width: 32, height: 32)
@@ -274,6 +309,24 @@ struct ContentView: View {
                 }
                 .accessibilityLabel("Exit test")
             }
+        }
+        HStack(spacing: 4) {
+            ForEach(MainScene.Power.allCases, id: \.self) { power in
+                let selected = trial?.power == power
+                Button {
+                    selectTrial(Trial(power: power))
+                } label: {
+                    powerImage(power, size: 21)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(selected ? Color.white : Color(uiColor: power.tint))
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .background(selected ? Color(uiColor: power.tint) : Color.white.opacity(0.84), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Test " + power.title)
+            }
+        }
         }
         .font(.system(size: 13, weight: .bold, design: .rounded))
         .buttonStyle(.plain)
@@ -340,18 +393,79 @@ private struct SkyView: UIViewRepresentable {
     }
 }
 
+private func powerImage(_ item: MainScene.Power, size: CGFloat) -> some View {
+    let image = item == .feather ? Image(uiImage: MainScene.Power.plume) : Image(systemName: item.symbol)
+    return image.resizable().scaledToFit().frame(width: size, height: size)
+}
+
+private struct PowerIntro: View {
+    let item: MainScene.Power
+    let seconds: Int?
+    let practice: Bool
+    let resume: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        let ink = HUD.ink(scheme)
+        let accent = Color(uiColor: FloatoonArt.indigo(dark))
+        let art = Color(uiColor: item.iconColor(dark: dark))
+        VStack(spacing: item == .black ? 10 : 16) {
+            powerImage(item, size: item == .black ? 36 : 52)
+                .foregroundStyle(dark && item == .black ? Color.white : art)
+                .accessibilityHidden(true)
+            Text(item.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+            if let seconds {
+                Label("Lasts \(seconds) seconds", systemImage: "timer")
+                    .font(.headline).foregroundStyle(accent)
+            }
+            Text(item.explanation).font(.body.weight(.medium))
+            if item == .black {
+                VStack(spacing: 7) {
+                    Text("Dodges and near misses earn 0 points.").bold()
+                    Text("Normal scoring returns when the boost ends.")
+                }
+                .font(.subheadline)
+                .padding(.vertical, 4)
+            }
+            Text(practice ? "Resume to try it." : "Touch the icon with your balloon to collect it.")
+                .font(.subheadline.weight(.semibold))
+            Button(action: resume) {
+                Label("Resume", systemImage: "play.fill")
+                    .font(.title3.bold()).foregroundStyle(HUD.ink(dark ? .light : .dark))
+                    .frame(maxWidth: .infinity, minHeight: 54)
+                    .background(accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .fontDesign(.rounded).multilineTextAlignment(.center)
+        .foregroundStyle(ink).padding(24).frame(maxWidth: 400)
+        .background(HUD.surface(scheme).opacity(0.94), in: RoundedRectangle(cornerRadius: 32))
+        .shadow(color: ink.opacity(0.16), radius: 20, y: 12).padding(20)
+    }
+}
+
 private struct PlayView<Controls: View>: View {
+    @State private var intro: (item: MainScene.Power, seconds: Int?)?
 
     let practice: MainScene.Special?
+    let powerTest: MainScene.Power?
+    private var testing: Bool { practice != nil || powerTest != nil }
     let covered: Bool
+    let testVisibility: Binding<Bool>?
     let controls: Controls
     @State private var practiceResult: GameplayNotice?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var scheme
+    @AppStorage(AudioPreference.music) private var musicEnabled = true
+    @AppStorage(AudioPreference.effects) private var effectsEnabled = true
+    private enum Panel { case balloons, settings }
+    @State private var panel: Panel?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("Floatoon.pauseHintShown") private var pauseHintShown = false
+    @State private var showingHint = false
     @State private var manuallyPaused = false
     @State private var rewards: [String] = []
-    private let achievementIDs = Bundle.main.object(forInfoDictionaryKey: "AchievementIDs") as? [String: String] ?? [:]
-
     private static func showNext(_ queue: Binding<[String]>, scene: MainScene) {
         guard !queue.wrappedValue.isEmpty else { return }
         scene.run(.sequence([.wait(forDuration: 3), .run { [weak scene] in
@@ -359,16 +473,6 @@ private struct PlayView<Controls: View>: View {
             withAnimation { _ = queue.wrappedValue.removeFirst() }
             showNext(queue, scene: scene)
         }]), withKey: "hideReward")
-    }
-
-    private static func report(_ achievementID: String?) {
-        guard let achievementID, GKLocalPlayer.local.isAuthenticated else { return }
-        let achievement = GKAchievement(identifier: achievementID)
-        achievement.percentComplete = 100
-        achievement.showsCompletionBanner = false
-        GKAchievement.report([achievement]) { error in
-            if let error { print("Game Center reporting failed: ", error) }
-        }
     }
 
     @StateObject private var timerModel = GameTimer()
@@ -384,13 +488,15 @@ private struct PlayView<Controls: View>: View {
                 .allowsHitTesting(false)
                 .ignoresSafeArea()
                 .onAppear {
-                    timerModel.practice = practice != nil
+                    timerModel.practice = testing
                     timerModel.onRecord = { [weak scene] in scene?.celebrateRecord() }
                     scene.practice = practice
+                    scene.powerTest = powerTest
                     let end = $practiceResult
                     scene.onPracticeEnd = { end.wrappedValue = $0 }
-                    if practice == nil && !achievementIDs.isEmpty {
+                    if !testing {
                         GKLocalPlayer.local.authenticateHandler = { [weak scene] controller, error in
+                            if GKLocalPlayer.local.isAuthenticated { FloatoonCenter.sync() }
                             if let controller {
                                 scene?.view?.window?.rootViewController?.present(controller, animated: true)
                             }
@@ -398,14 +504,14 @@ private struct PlayView<Controls: View>: View {
                         }
                     }
                     let queue = $rewards
-                    scene.onAchievement = { [weak scene, achievementIDs] milestone in
-                        guard let scene, scene.practice == nil else { return }
+                    scene.onAchievement = { [weak scene] milestone in
+                        guard let scene, !scene.testing else { return }
                         let key = "Floatoon.achievement." + milestone.rawValue
                         guard !UserDefaults.standard.bool(forKey: key) else { return }
                         UserDefaults.standard.set(true, forKey: key)
                         withAnimation { queue.wrappedValue.append(milestone.message) }
                         if queue.wrappedValue.count == 1 { Self.showNext(queue, scene: scene) }
-                        Self.report(achievementIDs[milestone.rawValue])
+                        FloatoonCenter.sync()
                     }
                     scene.onScore = { [weak timerModel] display in timerModel?.scoreDisplay = display }
                     scene.elapsedTime = { [weak timerModel] in timerModel?.elapsed ?? 0 }
@@ -418,11 +524,25 @@ private struct PlayView<Controls: View>: View {
                         timerModel?.reset()
                         timerModel?.start()
                     }
+                    scene.onDroneRespawn = { [weak timerModel, weak scene] holding in
+                        timerModel?.holdingForDrone = holding
+                        if holding { timerModel?.pause() }
+                        else if scene?.gameplayActive == true { timerModel?.resume() }
+                    }
                     scene.onGameOver = { [weak timerModel] in timerModel?.stop() }
-                    scene.onResults = { [weak timerModel] result in
+                    scene.onResults = { [weak timerModel, testing] result in
+                        if !testing { FloatoonCenter.submit(result) }
                         timerModel?.results = result
                     }
                     let paused = $manuallyPaused
+                    let info = $intro
+                    scene.onPowerIntro = { [weak scene, weak timerModel] item, seconds in
+                        scene?.gameplayActive = false
+                        timerModel?.pause()
+                        paused.wrappedValue = true
+                        info.wrappedValue = (item, seconds)
+                        scene?.saveRound()
+                    }
                     scene.onRestore = { [weak timerModel] time in
                         paused.wrappedValue = true
                         timerModel?.restorePaused(at: time)
@@ -430,37 +550,76 @@ private struct PlayView<Controls: View>: View {
                 }
 
             if let results = timerModel.results {
-                ResultsView(result: results) { scene.playAgain() }
+                ResultsView(result: results, paused: false, browse: { panel = .balloons }, settings: { panel = .settings }) { scene.playAgain() }
+                    .opacity(panel == nil ? 1 : 0)
                     // Center against the whole playfield, including asymmetric safe areas.
                     .ignoresSafeArea(.container)
             } else {
-                ScoreOverlay(display: timerModel.scoreDisplay)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .allowsHitTesting(false)
+                let display = timerModel.scoreDisplay
+                if display.power != nil, !display.final {
+                    let remaining = display.powerEnd - timerModel.elapsed
+                    let span = display.powerDuration - MainScene.Power.borderDelay
+                    if remaining > 0 && remaining <= span {
+                        BoostBorder(progress: min(1, remaining / span))
+                            .animation(.linear(duration: 0.1), value: remaining)
+                            .ignoresSafeArea()
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                Group {
+                    if let testVisibility {
+                        Button { testVisibility.wrappedValue.toggle() } label: {
+                            ScoreOverlay(display: display)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint(testVisibility.wrappedValue ? "Hide test controls" : "Show test controls")
+                    } else {
+                        ScoreOverlay(display: display).allowsHitTesting(false)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
                 Button {
-                    manuallyPaused.toggle()
-                    setActive(!manuallyPaused && scenePhase == .active)
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.65)
+                    manuallyPaused = true
+                    setActive(false)
                 } label: {
                     HStack(spacing: 6) {
-                        if manuallyPaused { PausePulse() }
+                        Image(systemName: "pause.fill").imageScale(.small)
                         Text(timeString(timerModel.elapsed)).monospacedDigit()
                     }
                     .font(GameAnnouncement.font)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 44)
                     .contentShape(Capsule())
+                    .modifier(CounterPulse(trigger: timerModel.minutePulse,
+                                        record: timerModel.celebratingRecord && !timerModel.isCelebratingMinute,
+                                        frenzyFill: timerModel.celebratingRecord ? 0 : timerModel.scoreDisplay.frenzyFill(at: timerModel.elapsed)))
                 }
                 .buttonStyle(TimerButtonStyle())
-                .modifier(CounterPulse(trigger: timerModel.minutePulse,
-                                        celebrating: timerModel.isCelebratingMinute || timerModel.celebratingRecord,
-                                        anchor: UnitPoint(x: 0.8, y: 0.5),
-                                        flashColor: timerModel.celebratingRecord ? .yellow : .floatoonGreen,
-                                        frenzyFill: timerModel.celebratingRecord ? 0 : timerModel.scoreDisplay.frenzyFill(at: timerModel.elapsed)))
                 .disabled(!timerModel.playing)
-                .accessibilityLabel(manuallyPaused ? "Resume game" : "Pause game")
+                .accessibilityLabel("Pause game")
                 .accessibilityValue(timeString(timerModel.elapsed))
                 .padding([.top, .trailing], 12)
+            }
+        }
+        .onChange(of: musicEnabled, initial: true) { _, enabled in scene.musicEnabled = enabled }
+        .onChange(of: effectsEnabled, initial: true) { _, enabled in scene.effectsEnabled = enabled }
+        .onChange(of: timerModel.playing) { _, playing in
+            showingHint = playing && !testing && !manuallyPaused && !pauseHintShown
+            if showingHint { pauseHintShown = true }
+        }
+        .overlay(alignment: .topTrailing) {
+            if showingHint && !manuallyPaused && timerModel.elapsed < 4 {
+                Text("Tap to pause ↑")
+                    .font(.system(.caption, design: .rounded, weight: .semibold))
+                    .foregroundStyle(HUD.ink(scheme))
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(HUD.surface(scheme).opacity(0.9), in: Capsule())
+                    .padding(.trailing, 12).padding(.top, testVisibility?.wrappedValue == true ? 150 : 64)
+                    .allowsHitTesting(false)
             }
         }
         .onChange(of: covered) { _, hidden in
@@ -468,10 +627,10 @@ private struct PlayView<Controls: View>: View {
             setActive(!hidden && !manuallyPaused && scenePhase == .active)
         }
         .onDisappear {
-            if practice != nil { timerModel.stop() }
+            if testing { scene.gameplayActive = false; timerModel.stop() }
         }
         .overlay {
-            if let practiceResult {
+            if !manuallyPaused, let practiceResult {
                 GameAnnouncement(notice: practiceResult)
                     .allowsHitTesting(false)
             }
@@ -481,7 +640,7 @@ private struct PlayView<Controls: View>: View {
             setActive(!covered && phase == .active && !manuallyPaused)
         }
         .overlay(alignment: .top) {
-            if timerModel.results == nil, let rewardMessage = rewards.first {
+            if !manuallyPaused, timerModel.results == nil, let rewardMessage = rewards.first {
                 HStack(spacing: 12) {
                     Image(systemName: "trophy.fill").foregroundStyle(scheme == .dark ? .yellow : Color(uiColor: FloatoonArt.ui(0x8C4E18))).font(.title2)
                     Text(rewardMessage)
@@ -492,17 +651,97 @@ private struct PlayView<Controls: View>: View {
                 .padding(14)
                 .background(HUD.surface(scheme).opacity(0.8), in: RoundedRectangle(cornerRadius: 20))
                 .padding(.horizontal, 12)
-                .padding(.top, 108)
+                .padding(.top, testVisibility?.wrappedValue == true ? 150 : 64)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .allowsHitTesting(false)
             }
         }
-        .overlay(alignment: .top) { controls }
+        .overlay(alignment: .top) {
+            if testVisibility?.wrappedValue == true && !manuallyPaused && timerModel.results == nil {
+                controls
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if !testing && scene.isWaitingToStart && !timerModel.playing && !manuallyPaused {
+                HStack {
+                    Button { panel = .balloons } label: {
+                        Image(systemName: "balloon.fill")
+                            .foregroundStyle(HUD.ink(scheme))
+                            .frame(width: 46, height: 46)
+                            .background(HUD.surface(scheme), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Balloons")
+                    CenterMenu()
+                    SettingsButton { panel = .settings }
+                }
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity)
+                    .ignoresSafeArea(.container, edges: .horizontal)
+            }
+        }
         .overlay {
             GameplayLayer(scene: scene)
                 .ignoresSafeArea()
                 .allowsHitTesting(!manuallyPaused && timerModel.results == nil)
         }
+        .blur(radius: manuallyPaused || panel != nil ? 3 : 0)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: manuallyPaused)
+        .allowsHitTesting(!manuallyPaused)
+        .accessibilityHidden(manuallyPaused)
+        .overlay {
+            if panel == nil && manuallyPaused && timerModel.playing && timerModel.results == nil {
+                Group {
+                    if let intro {
+                        let card = PowerIntro(item: intro.item, seconds: intro.seconds, practice: testing) {
+                            UserDefaults.standard.set(true, forKey: intro.item.introKey + (testing ? ".test" : ""))
+                            self.intro = nil
+                            resumePlay()
+                        }
+                        ViewThatFits(in: .vertical) {
+                            card.fixedSize(horizontal: false, vertical: true)
+                            ScrollView { card.frame(maxWidth: .infinity) }
+                        }
+                    } else {
+                        ResultsView(result: scene.roundStats(seconds: Int(timerModel.elapsed)),
+                                    paused: true, browse: { panel = .balloons }, settings: { panel = .settings }, replay: resumePlay)
+                            .ignoresSafeArea(.container)
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: manuallyPaused)
+        .allowsHitTesting(panel == nil)
+        .accessibilityHidden(panel != nil)
+        .overlay {
+            if let panel {
+                Group {
+                    switch panel {
+                    case .settings:
+                        AudioSettings(close: closePanel)
+                    case .balloons:
+                        BalloonCollection(close: closePanel)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(.container, edges: .horizontal)
+                .accessibilityAddTraits(.isModal)
+                .accessibilityAction(.escape, closePanel)
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: panel)
+    }
+
+    private func closePanel() {
+        if panel == .balloons { scene.refreshBalloon() }
+        panel = nil
+    }
+
+    private func resumePlay() {
+        manuallyPaused = false
+        setActive(!covered && scenePhase == .active)
     }
 
     private func setActive(_ active: Bool) {
@@ -517,37 +756,45 @@ private struct PlayView<Controls: View>: View {
 
     // Keep the time legible even when the pause action is disabled.
     private struct TimerButtonStyle: ButtonStyle {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         func makeBody(configuration: Configuration) -> some View {
-            configuration.label.opacity(configuration.isPressed ? 0.7 : 1)
+            configuration.label
+                .brightness(configuration.isPressed ? -0.09 : 0)
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.95 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: configuration.isPressed)
         }
     }
 
     private struct CounterPulse: ViewModifier {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         let trigger: Int
-        let celebrating: Bool
-        let anchor: UnitPoint
-        var flashColor: Color = .floatoonGreen
+        var record = false
+        var bounce = true
         @Environment(\.colorScheme) private var scheme
         var frenzyFill: Double = 0
 
         func body(content: Content) -> some View {
             content
                 .keyframeAnimator(initialValue: CounterValues(), trigger: trigger) { content, pulse in
-                    let amount = celebrating && frenzyFill == 0 ? pulse.highlight : 0
-                    let ink = Color(red: 0.01, green: 0.14, blue: 0.06)
+                    let amount = pulse.highlight
+                    let ink = HUD.ink(scheme)
+                    let surface = HUD.surface(scheme)
+                    let foreground = ink.mix(with: record ? HUD.ink(.light) : surface, by: amount)
+                    let background = surface.mix(with: record ? .yellow : ink, by: amount)
                     content
-                        .foregroundStyle(HUD.ink(scheme).mix(with: ink, by: amount))
+                        .foregroundStyle(foreground)
                         .background {
-                            HUD.capsule(scheme)
+                            Capsule().fill(background.opacity(0.8))
+                                .overlay(Capsule().strokeBorder(foreground.opacity(0.08), lineWidth: 1))
                             if frenzyFill > 0 {
                                 Color.red
                                     .scaleEffect(x: 1, y: frenzyFill, anchor: .bottom)
                                     .animation(.linear(duration: 0.1), value: frenzyFill)
                                     .clipShape(Capsule())
+                                    .opacity(1 - amount)
                             }
-                            Capsule().fill(flashColor).opacity(amount)
                         }
-                        .scaleEffect(celebrating ? pulse.scale : 1, anchor: anchor)
+                        .scaleEffect(bounce && !reduceMotion ? pulse.scale : 1)
                 } keyframes: { _ in
                     KeyframeTrack(\.scale) {
                         CubicKeyframe(1.15, duration: 0.125, endVelocity: 0)
@@ -559,24 +806,55 @@ private struct PlayView<Controls: View>: View {
                         CubicKeyframe(1.0, duration: 0.085, endVelocity: 0)
                     }
                     KeyframeTrack(\.highlight) {
-                        CubicKeyframe(1.0, duration: 0.225)
-                        LinearKeyframe(1.0, duration: 0.175)
-                        CubicKeyframe(0.0, duration: 0.6)
+                        CubicKeyframe(1.0, duration: 0.25, endVelocity: 0)
+                        CubicKeyframe(0.0, duration: 0.25, endVelocity: 0)
                     }
                 }
         }
     }
 
+    private struct BoostBorder: View {
+        let progress: Double
+        private let width: CGFloat = 3.78
+        private let color = Color(uiColor: FloatoonArt.boostOrange)
+
+        private func radii(_ proxy: GeometryProxy) -> RectangleCornerRadii {
+            let corners = proxy.containerCornerInsets
+            if #available(iOS 27, *), var radii = proxy.concentricCornerRadii {
+                // Keep the Duo cover's hinge edge square.
+                if max(radii.topLeading, radii.bottomLeading) <= 10 &&
+                    min(radii.topTrailing, radii.bottomTrailing) > 24 {
+                    radii.topLeading = 0
+                    radii.bottomLeading = 0
+                }
+                return radii
+            }
+            // Older systems include status items in the top corner insets.
+            let left = corners.bottomLeading.width
+            let right = corners.bottomTrailing.width
+            return RectangleCornerRadii(topLeading: left, bottomLeading: left,
+                                        bottomTrailing: right, topTrailing: right)
+        }
+
+        var body: some View {
+            GeometryReader { proxy in
+                UnevenRoundedRectangle(cornerRadii: radii(proxy), style: .continuous)
+                    .inset(by: width / 2)
+                    .trim(from: 0, to: progress)
+                    .stroke(color, style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .miter))
+            }
+        }
+    }
+
     private struct ScoreOverlay: View {
-        @Environment(\.colorScheme) private var scheme
         let display: MainScene.ScoreDisplay
 
         var body: some View {
             HStack(spacing: 4) {
                 Image(systemName: "star.fill").font(.system(size: 12))
                 Text(display.pointsText).monospacedDigit()
-                if display.stage == .frenzy && !display.final {
-                    Text("×2")
+                if (display.stage == .frenzy || display.power == .double) && !display.final {
+                    Text(display.stage == .frenzy && display.power == .double ? "×4" : "×2")
                         .font(.system(size: 12, weight: .heavy, design: .rounded))
                 }
             }
@@ -585,9 +863,8 @@ private struct PlayView<Controls: View>: View {
             .minimumScaleFactor(0.65)
             .frame(maxWidth: 88, minHeight: 44)
             .padding(.horizontal, 9)
-            .foregroundStyle(HUD.ink(scheme))
-            .background { HUD.capsule(scheme) }
             .transaction { $0.animation = nil }
+            .modifier(CounterPulse(trigger: display.dodgePulse, bounce: display.plainDodge))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(display.final ? "Final score" : "Score")
             .accessibilityValue(display.pointsText)
@@ -597,6 +874,9 @@ private struct PlayView<Controls: View>: View {
 
     private struct ResultsView: View {
         let result: MainScene.Results
+        let paused: Bool
+        let browse: () -> Void
+        let settings: () -> Void
         let replay: () -> Void
         @Environment(\.colorScheme) private var scheme
         private var ink: Color { HUD.ink(scheme) }
@@ -639,7 +919,7 @@ private struct PlayView<Controls: View>: View {
 
         private var card: some View {
             VStack(spacing: 18) {
-                Text("Game Over").font(.system(size: 36, weight: .heavy, design: .rounded))
+                Text(paused ? "Paused" : "Game Over").font(.system(size: 36, weight: .heavy, design: .rounded))
                 Label(headline, systemImage: "trophy.fill")
                     .font(.subheadline.bold())
                     .padding(.horizontal, 14).padding(.vertical, 7)
@@ -653,7 +933,7 @@ private struct PlayView<Controls: View>: View {
                            best: max(result.points, result.previousScore).formatted())
                 }
                 let gap = result.previousTime - result.seconds
-                if (1...10).contains(gap) {
+                if !paused && (1...10).contains(gap) {
                     Text("Just \(gap) \(gap == 1 ? "second" : "seconds") shy of your best time!")
                         .font(.subheadline.bold()).foregroundStyle(indigo)
                 }
@@ -665,8 +945,9 @@ private struct PlayView<Controls: View>: View {
                     stat("paperplane.fill", "Planes dodged", String(result.planes))
                     stat("flame.fill", "Rockets dodged", String(result.rockets))
                 }
+                HStack { CollectionButton(open: browse); CenterMenu(); SettingsButton(open: settings) }
                 Button(action: replay) {
-                    Label("Play Again", systemImage: "arrow.clockwise")
+                    Label(paused ? "Resume" : "Play Again", systemImage: paused ? "play.fill" : "arrow.clockwise")
                         .font(.title3.bold()).foregroundStyle(HUD.ink(scheme == .dark ? .light : .dark))
                         .frame(maxWidth: .infinity, minHeight: 54)
                         .background(indigo, in: Capsule())
@@ -678,7 +959,7 @@ private struct PlayView<Controls: View>: View {
             .foregroundStyle(ink)
             .padding(24)
             .frame(maxWidth: 400)
-            .background(HUD.surface(scheme).opacity(0.8), in: RoundedRectangle(cornerRadius: 32))
+            .background((scheme == .dark ? Color(uiColor: FloatoonArt.sky(true)).mix(with: .black, by: 0.3) : HUD.surface(scheme)).opacity(0.8), in: RoundedRectangle(cornerRadius: 32))
             .shadow(color: ink.opacity(0.16), radius: 20, y: 12)
             .padding(20)
         }
@@ -697,20 +978,6 @@ private struct PlayView<Controls: View>: View {
         var highlight: Double = 0
     }
 
-    private struct PausePulse: View {
-        @State private var dimmed = false
-
-        var body: some View {
-            Image(systemName: "pause.fill")
-                .opacity(dimmed ? 0.22 : 1)
-                .onAppear {
-                    withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
-                        dimmed = true
-                    }
-                }
-        }
-    }
-
     private func timeString(_ interval: TimeInterval) -> String {
         let intVal = Int(interval)
         let mins = intVal / 60
@@ -721,4 +988,268 @@ private struct PlayView<Controls: View>: View {
 
 #Preview {
     ContentView()
+}
+
+
+private struct CollectionButton: View {
+    let open: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(BalloonStyle.pointsKey) private var total = 0.0
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 8) {
+                Image(systemName: "balloon.fill")
+                Text("Balloons")
+                Text("\(BalloonStyle.allCases.filter { Double($0.cost) <= total }.count)/\(BalloonStyle.allCases.count)")
+                    .opacity(0.7)
+                Image(systemName: "chevron.right").font(.caption.bold())
+            }
+            .font(.system(.subheadline, design: .rounded, weight: .bold))
+            .foregroundStyle(HUD.ink(scheme))
+            .padding(.horizontal, 18).frame(minHeight: 46)
+            .background(HUD.surface(scheme).opacity(0.9), in: Capsule())
+        }.buttonStyle(.plain)
+    }
+}
+
+private struct BalloonCollection: View {
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(BalloonStyle.pointsKey) private var total = 0.0
+    @AppStorage(BalloonStyle.choiceKey) private var choice = BalloonStyle.lime.rawValue
+    private var dark: Bool { scheme == .dark }
+    private var ink: Color { HUD.ink(scheme) }
+    private var accent: Color { Color(uiColor: FloatoonArt.indigo(dark)) }
+
+    var body: some View {
+        let styles = BalloonStyle.allCases
+        let next = styles.first { Double($0.cost) > total }
+        let previous = styles.last { Double($0.cost) <= total } ?? .lime
+        VStack(spacing: 14) {
+            Text("Balloons").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+            ScrollView {
+                VStack(spacing: 0) {
+                    VStack(spacing: 10) {
+                        Label("\(Int(total).formatted()) lifetime points", systemImage: "star.fill")
+                            .font(.headline)
+                        if let next {
+                            ProgressView(value: total - Double(previous.cost), total: Double(next.cost - previous.cost))
+                                .tint(accent)
+                            Text("\((next.cost - Int(total)).formatted()) more to unlock \(next.rawValue)")
+                        } else {
+                            Text("All balloons unlocked")
+                        }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .padding(16).frame(maxWidth: .infinity)
+                    .background(HUD.surface(scheme), in: RoundedRectangle(cornerRadius: 22))
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 10)], spacing: 10) {
+                        ForEach(styles, id: \.self) { item in
+                            let locked = total < Double(item.cost)
+                            let selected = BalloonStyle.selected == item
+                            Button {
+                                choice = item.rawValue
+                                close()
+                            } label: {
+                                VStack(spacing: 5) {
+                                    Image(uiImage: item.image(dark)).resizable().scaledToFit()
+                                        .frame(height: 58)
+                                        .background {
+                                            if let halo = item.halo {
+                                                Image(uiImage: halo).resizable().scaledToFit()
+                                                    .frame(width: 74, height: 83).offset(y: -3)
+                                            }
+                                        }
+                                    Text(item.rawValue).font(.subheadline.bold())
+                                    HStack(spacing: 3) {
+                                        if locked { Image(systemName: "lock.fill") }
+                                        Text(locked ? item.cost.formatted() : (selected ? "Selected" : "Choose"))
+                                    }.font(.caption.bold()).opacity(0.8)
+                                }
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                                .padding(.vertical, 9).frame(maxWidth: .infinity)
+                                .background(HUD.surface(scheme).opacity(locked ? 0.64 : 1), in: RoundedRectangle(cornerRadius: 20))
+                                .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(selected ? accent : .clear, lineWidth: 3))
+                            }
+                            .buttonStyle(.plain).disabled(locked)
+                            .accessibilityLabel(item.rawValue + (locked ? ", unlock at \(item.cost) points" : selected ? ", selected" : ", choose"))
+                        }
+                    }.padding(.vertical, 10)
+                    Text("Earn points across regular games. Choosing a balloon keeps all your points.")
+                        .font(.footnote).multilineTextAlignment(.center).padding(.horizontal)
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            PanelDone(close: close)
+        }
+        .frame(maxHeight: 680)
+        .modifier(PanelSurface())
+    }
+}
+
+private enum FloatoonCenter {
+    static let prefix = "com.coderunner.Floatoon."
+    static func sync() {
+        let player = GKLocalPlayer.local
+        guard player.isAuthenticated else { return }
+        let defaults = UserDefaults.standard
+        let key = "Floatoon.synced." + player.gamePlayerID + "."
+        let items = MainScene.Milestone.allCases.filter {
+            defaults.bool(forKey: "Floatoon.achievement." + $0.rawValue) && !defaults.bool(forKey: key + $0.rawValue)
+        }
+        guard !items.isEmpty else { return }
+        let achievements = items.map { item in
+            let achievement = GKAchievement(identifier: prefix + item.rawValue)
+            achievement.percentComplete = 100
+            achievement.showsCompletionBanner = false
+            return achievement
+        }
+        GKAchievement.report(achievements) { error in
+            if let error { print("Game Center achievements:", error); return }
+            for item in items { defaults.set(true, forKey: key + item.rawValue) }
+        }
+    }
+
+    static func submit(_ result: MainScene.Results) {
+        let player = GKLocalPlayer.local
+        guard player.isAuthenticated else { return }
+        let scores = ["survival": result.seconds, "score": Int(result.points),
+                      "nearMisses": result.nearMisses, "singleLife": result.longestLife]
+        for (name, value) in scores where value > 0 {
+            let id = prefix + name
+            // An inactive weekly period must not block an all-time submission.
+            for board in [id, id + ".weekly"] {
+                GKLeaderboard.submitScore(value, context: 0, player: player, leaderboardIDs: [board]) { error in
+                    if let error { print("Game Center leaderboard", board, error) }
+                }
+            }
+        }
+    }
+}
+
+private enum AudioPreference {
+    static let music = "Floatoon.musicEnabled"
+    static let effects = "Floatoon.effectsEnabled"
+}
+
+private struct PanelSurface: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    func body(content: Content) -> some View {
+        let surface = scheme == .dark ? Color(uiColor: FloatoonArt.sky(true)).mix(with: .black, by: 0.3) : HUD.surface(scheme)
+        content
+            .fontDesign(.rounded)
+            .foregroundStyle(HUD.ink(scheme))
+            .padding(24)
+            .frame(maxWidth: 400)
+            .background(surface.opacity(0.8), in: RoundedRectangle(cornerRadius: 32))
+            .shadow(color: HUD.ink(scheme).opacity(0.16), radius: 20, y: 12)
+            .padding(20)
+    }
+}
+
+private struct PanelDone: View {
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        Button(action: close) {
+            Text("Done")
+                .font(.title3.bold())
+                .foregroundStyle(HUD.ink(scheme == .dark ? .light : .dark))
+                .frame(maxWidth: .infinity, minHeight: 54)
+                .background(Color(uiColor: FloatoonArt.indigo(scheme == .dark)), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct SettingsButton: View {
+    @Environment(\.colorScheme) private var scheme
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Image(systemName: "gearshape.fill")
+                .foregroundStyle(HUD.ink(scheme))
+                .frame(width: 46, height: 46)
+                .background(HUD.surface(scheme), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Settings")
+    }
+}
+
+private struct AudioSwitch: ToggleStyle {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        Button { configuration.isOn.toggle() } label: {
+            HStack(spacing: 10) {
+                configuration.label
+                Spacer(minLength: 0)
+                Capsule()
+                    .fill(configuration.isOn ? Color(uiColor: BalloonStyle.lime.color(scheme == .dark)) : HUD.ink(scheme).opacity(0.35))
+                    .frame(width: 52, height: 30)
+                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                        Circle().fill(.white).frame(width: 24, height: 24).padding(3)
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: configuration.isOn)
+            }
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
+    }
+}
+
+private struct AudioSettings: View {
+    let close: () -> Void
+    @AppStorage(AudioPreference.music) private var music = true
+    @AppStorage(AudioPreference.effects) private var effects = true
+
+    private var card: some View {
+        VStack(spacing: 18) {
+            Text("Settings").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+            VStack(spacing: 6) {
+                Toggle(isOn: $music) { Label("Background Music", systemImage: "music.note") }
+                Divider()
+                Toggle(isOn: $effects) { Label("Sound Effects", systemImage: "speaker.wave.2.fill") }
+            }
+            .font(.headline)
+            .toggleStyle(AudioSwitch())
+            PanelDone(close: close)
+        }
+        .modifier(PanelSurface())
+    }
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            card.fixedSize(horizontal: false, vertical: true)
+            ScrollView { card.frame(maxWidth: .infinity) }
+        }
+    }
+}
+
+private struct CenterMenu: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var signedOut = false
+    private func show(_ state: GKGameCenterViewControllerState) {
+        guard GKLocalPlayer.local.isAuthenticated else { signedOut = true; return }
+        GKAccessPoint.shared.trigger(state: state) {}
+    }
+    var body: some View {
+        Menu {
+            Button("Leaderboards", systemImage: "chart.bar.fill") { show(.leaderboards) }
+            Button("Achievements", systemImage: "medal.fill") { show(.achievements) }
+        } label: {
+            Image(systemName: "trophy.fill").foregroundStyle(HUD.ink(scheme))
+                .frame(width: 46, height: 46).background(HUD.surface(scheme), in: Circle())
+        }
+        .accessibilityLabel("Game Center")
+        .alert("Game Center unavailable", isPresented: $signedOut) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Check your Game Center sign-in in Settings and your internet connection.") }
+    }
 }

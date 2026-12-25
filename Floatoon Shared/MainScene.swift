@@ -5,12 +5,113 @@ import Speech
 import Accelerate
 
 final class MainScene: SKScene {
+    // Crossfade passages of the original recording on a shared phrase grid.
+    private final class Driftwood {
+        enum Passage: String, CaseIterable { case Air, Wood, Bloom, Rest }
+        private var tracks: [Passage: AVAudioPlayer] = [:]
+        private var current: Passage?
+        private var nextChange = 0.0
+        private var lastMode = ""
+        private var pending: [Passage: DispatchWorkItem] = [:]
+
+        init() {
+            for part in Passage.allCases {
+                guard let url = Bundle.main.url(forResource: "Drift" + part.rawValue, withExtension: "wav"),
+                      let track = try? AVAudioPlayer(contentsOf: url) else { continue }
+                track.numberOfLoops = -1
+                track.enableRate = true
+                track.volume = 0
+                track.prepareToPlay()
+                tracks[part] = track
+            }
+        }
+
+        private func fade(_ part: Passage, over duration: Double) {
+            guard let track = tracks[part] else { return }
+            pending[part]?.cancel()
+            track.setVolume(0, fadeDuration: duration)
+            let stop = DispatchWorkItem { [weak track] in track?.pause() }
+            pending[part] = stop
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: stop)
+        }
+
+        func quiet(_ duration: Double) {
+            for part in tracks.keys where tracks[part]?.isPlaying == true { fade(part, over: duration) }
+            lastMode = ""
+        }
+
+        func update(_ time: Double, stage: Pacing.Stage, special: Bool) {
+            let mode = special ? "special" : stage.rawValue
+            guard mode != lastMode || time >= nextChange else { return }
+            let tier = Int(time / 300)
+            var rate: Float = 1
+            var level: Float = 0.34
+            let part: Passage
+            if special {
+                part = .Bloom
+                rate = 0.88
+                level = 0.27
+            } else {
+                switch stage {
+                case .relief, .breather:
+                    part = .Rest
+                    level = 0.23
+                case .anticipation:
+                    part = .Wood
+                    rate = 1.08
+                case .frenzy:
+                    part = .Bloom
+                    rate = 1.22
+                case .normal:
+                    if time < 30 { part = .Air }
+                    else if time < 120 { part = .Wood }
+                    else {
+                        let choices: [Passage] = tier.isMultiple(of: 2) ? [.Wood, .Bloom, .Air] : [.Bloom, .Rest, .Wood]
+                        part = choices.filter { $0 != current }.randomElement() ?? .Wood
+                        rate = min(1.1, 1 + Float(tier) * 0.015)
+                    }
+                }
+            }
+            lastMode = mode
+            nextChange = time + Double.random(in: 11...19)
+            if time < 30 { nextChange = min(nextChange, 30) }
+            else if time < 120 { nextChange = min(nextChange, 120) }
+            else { nextChange = min(nextChange, Double(tier + 1) * 300) }
+            guard let track = tracks[part] else { return }
+            let old = current
+            if let old, old != part {
+                let offset = tracks[old]?.currentTime ?? 0
+                fade(old, over: 0.65)
+                track.currentTime = offset.truncatingRemainder(dividingBy: 2.857)
+            }
+            pending.removeValue(forKey: part)?.cancel()
+            current = part
+            track.rate = rate
+            if !track.isPlaying { track.volume = 0; track.play() }
+            track.setVolume(level, fadeDuration: 0.65)
+        }
+    }
+
+    private lazy var music = Driftwood()
+
     private enum Cue: String, CaseIterable {
         case warning = "Warning-A", pop = "Pop", frenzy = "Frenzy"
         case life = "Life", unlock = "Unlock", record = "Record", gameOver = "GameOver"
-        case celebration = "Celebration", survival = "Survival", perfectFrenzy = "PerfectFrenzy"
+        case pickup = "Pickup", celebration = "Celebration", survival = "Survival", perfectFrenzy = "PerfectFrenzy", nearMiss = "NearMiss"
     }
     private var players: [Cue: AVAudioPlayer] = [:]
+
+    var musicEnabled = true {
+        didSet { if !musicEnabled { music.quiet(0.22) } }
+    }
+    var effectsEnabled = true {
+        didSet {
+            if !effectsEnabled {
+                players.values.forEach { $0.stop() }
+                trackingUntil.removeAll()
+            }
+        }
+    }
 
     private func prepareSounds() {
         try? AVAudioSession.sharedInstance().setCategory(.ambient)
@@ -23,10 +124,33 @@ final class MainScene: SKScene {
         }
     }
 
+    private var trackingUntil: [Cue: TimeInterval] = [:]
+    private var balloonPan: Float {
+        let travel = size.width / 2 - Flight.rx
+        guard travel > 0 else { return 0 }
+        // Keep a little signal on the far channel for comfortable headphone playback.
+        return 0.85 * Float(max(-1, min(1, (flight.point.x - size.width / 2) / travel)))
+    }
+
+    private func trackSounds() {
+        guard !trackingUntil.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let pan = balloonPan
+        for (cue, end) in trackingUntil {
+            if now >= end { trackingUntil[cue] = nil }
+            else if let player = players[cue], abs(player.pan - pan) >= 0.01 {
+                player.pan = pan
+            }
+        }
+    }
+
     private func sound(_ cue: Cue) {
-        guard gameplayActive, let player = players[cue] else { return }
+        guard effectsEnabled, gameplayActive, let player = players[cue] else { return }
         player.currentTime = 0
-        player.play()
+        player.pan = balloonPan
+        if player.play() {
+            trackingUntil[cue] = ProcessInfo.processInfo.systemUptime + player.duration
+        }
     }
 
     private let tapImpact = UIImpactFeedbackGenerator(style: .soft)
@@ -44,12 +168,13 @@ final class MainScene: SKScene {
     var onAchievement: ((Milestone) -> Void)?
     private var nextLifeAt: TimeInterval = 300
     private var darkAppearance = false
-    private var lifeColor: UIColor { FloatoonArt.coral(darkAppearance) }
-    private var lifeTexture: SKTexture { matteBalloonTexture(color: lifeColor) }
-    private var balloonTextures: [UIColor: SKTexture] = [:]
+    private var lifeColor: UIColor { BalloonStyle.lime.color(darkAppearance) }
+    private var lifeTexture: SKTexture { texture(for: .lime) }
+    private var balloonTextures: [BalloonStyle: SKTexture] = [:]
     var gameplayActive = true {
         didSet {
             lastTime = nil
+            if !gameplayActive { music.quiet(0.22) }
             if !gameplayActive { players.values.forEach { $0.stop() } }
             if !gameplayActive { removeAction(forKey: "popHapticTail") }
             isPaused = !gameplayActive
@@ -58,11 +183,13 @@ final class MainScene: SKScene {
     }
     var onGameStart: (() -> Void)?
     var onReset: (() -> Void)?
+    var onDroneRespawn: ((Bool) -> Void)?
     var onGameOver: (() -> Void)?
     var onResults: ((Results) -> Void)?
 
     private enum Phase { case ready, flying, popping, over }
     private var phase = Phase.ready
+    var isWaitingToStart: Bool { phase == .ready }
     private let balloon = SKNode()
     private let message = SKSpriteNode()
     // Keep the color indices stable for rounds saved by earlier builds.
@@ -72,15 +199,23 @@ final class MainScene: SKScene {
             : [0x384582, 0x725091, 0xA85919, 0x854861, 0xBE4B3C, 0x477345]
         return colors.map(FloatoonArt.ui)
     }
-    private var balloonColor: UIColor { palette[colorIndex] }
+    private var threadColor: UIColor {
+        powers.active == .black ? .darkGray : balloonColor
+    }
+
+    private var balloonColor: UIColor {
+        powers.active == .black ? Power.black.tint : style.color(darkAppearance)
+    }
 
     func setDarkAppearance(_ dark: Bool) {
         guard darkAppearance != dark else { return }
         darkAppearance = dark
+        if let item = powers.pickup { token?.texture = pickupTexture(item) }
+        balloonTextures.removeAll()
         cloudShapes.forEach { $0.fillColor = FloatoonArt.cloud(dark).cgColor }
         if let body = balloon.childNode(withName: "body") as? SKSpriteNode {
-            body.texture = matteBalloonTexture(color: balloonColor)
-            (balloon.childNode(withName: "thread") as? SKShapeNode)?.strokeColor = balloonColor
+            body.texture = (powers.active == .black ? blackTexture : texture(for: style))
+            (balloon.childNode(withName: "thread") as? SKShapeNode)?.strokeColor = threadColor
         }
         for life in lives { life.texture = lifeTexture }
         announcementTextures.removeAll()
@@ -91,7 +226,7 @@ final class MainScene: SKScene {
             updateAnnouncements(at: elapsedTime())
         }
     }
-    private var colorIndex = 0
+    private var style = BalloonStyle.selected
     private let lifeRow = SKNode()
     private var lives: [SKSpriteNode] = []
     // Coordinates belong to the last rendered playfield, not app-switcher layouts.
@@ -196,6 +331,8 @@ final class MainScene: SKScene {
 
     // Temporary encounter tests run in their own scene, without a checkpoint.
     var practice: Special?
+    var powerTest: Power?
+    var testing: Bool { practice != nil || powerTest != nil }
     var onPracticeEnd: ((GameplayNotice) -> Void)?
 
     enum Special: Int, CaseIterable, Codable {
@@ -264,13 +401,16 @@ final class MainScene: SKScene {
         if let event = rotation.active {
             guard time >= event.end else { return }
             if event.clean {
-                score.points += 200
+                onAchievement?(.cleanSweep)
+                powers.encounterBonus = Int(200 * powers.multiplier(time))
+                score.points += Double(powers.encounterBonus)
                 sound(.celebration)
                 milestone.notificationOccurred(.success)
             }
             clearShots()
             rotation.finish(at: time)
             if practice != nil {
+                music.quiet(0.5)
                 phase = .over
                 onGameOver?()
                 onPracticeEnd?(event.clean ? .perfect : GameplayNotice(.mode, "Test complete", "checkmark"))
@@ -281,7 +421,7 @@ final class MainScene: SKScene {
             breatherUntil = event.clean ? 0 : time + 1.5
             pacing.endsAt = time + 7
             nextLaunchTime = time + 2
-        } else if time >= rotation.due && pacing.stage == .normal {
+        } else if time >= rotation.due && pacing.stage == .normal && powers.active != .black {
             rotation.draining = true
             pacing.endsAt = time + 10
             guard shots.isEmpty, phase == .flying else { return }
@@ -667,7 +807,7 @@ final class MainScene: SKScene {
             let hit = abs(distance - wave.radius) < 33 && dx * x + dy * y > distance * cos(Wave.halfAngle)
             if hit && wave.didPush != true {
                 event.waves[i].didPush = true
-                pushAlongWave(wave)
+                if powers.active != .black { pushAlongWave(wave) }
             }
             if wave.radius >= Wave.reach {
                 event.waves.remove(at: i)
@@ -679,7 +819,7 @@ final class MainScene: SKScene {
 
 
     private enum PassAward: String, Codable {
-        case dodge, nearMiss
+        case dodge, nearMiss, suppressed
     }
 
     private struct Shot {
@@ -853,6 +993,8 @@ final class MainScene: SKScene {
     }
 
     private struct RoundScore: Codable {
+        // Optional for checkpoints from before the collection was introduced.
+        var collectionBase: Double?
         var combo: NearMissCombo?
         var points: Double = 0
         var seconds = 0
@@ -896,9 +1038,16 @@ final class MainScene: SKScene {
 
     enum Milestone: String, CaseIterable {
         case birdwatcher, closeCalls, tripleThreat, doublePerfect
+        case firstFlight, steadyHand, hatTrick, cleanSweep, fourFigures, highFlyer
 
         var message: String {
             switch self {
+            case .firstFlight: return "First Flight — Stayed afloat for 30 seconds!"
+            case .steadyHand: return "Steady Hand — Survived 90 seconds on one life!"
+            case .hatTrick: return "Thread the Needle — Reached a 3× near-miss combo!"
+            case .cleanSweep: return "Clean Sweep — Finished a special encounter without a pop!"
+            case .fourFigures: return "Four Figures — Scored 1,000 points in one run!"
+            case .highFlyer: return "High Flyer — Survived 10 minutes in one run!"
             case .birdwatcher: return "Birdwatcher — Dodged 5 birds in one run!"
             case .closeCalls: return "Close Shave — Made 3 near misses in one run!"
             case .tripleThreat: return "Triple Threat — Dodged all 3 types on one life!"
@@ -916,6 +1065,12 @@ final class MainScene: SKScene {
         var closeCalls = 0
         var dodgedThisLife = Set<Kind>()
         var perfectFrenzies = 0
+        var lifeStart: Double?
+        var longestLife: Int?
+
+        mutating func recordLife(until time: Double) {
+            longestLife = max(longestLife ?? 0, Int(time - (lifeStart ?? 0)))
+        }
 
         mutating func dodge(_ kind: Kind) -> [Milestone] {
             var earned: [Milestone] = []
@@ -937,6 +1092,7 @@ final class MainScene: SKScene {
         let seconds: Int
         let points: Double
         let birds, planes, rockets, nearMisses, combo: Int
+        let longestLife: Int
         let previousTime: Int
         let previousScore: Double
         var newTime: Bool { seconds > previousTime }
@@ -954,15 +1110,20 @@ final class MainScene: SKScene {
     private var progress = RunProgress()
     private var results: Results?
 
-    private func finishRound() {
+    func roundStats(seconds: Int) -> Results {
         let defaults = UserDefaults.standard
-        let result = Results(seconds: score.seconds, points: score.points,
+        return Results(seconds: seconds, points: score.points,
                              birds: progress.birds, planes: progress.planes ?? 0,
                              rockets: progress.rockets ?? 0, nearMisses: progress.closeCalls,
                              combo: progress.bestCombo ?? 0,
+                             longestLife: progress.longestLife ?? 0,
                              previousTime: defaults.integer(forKey: Results.timeKey),
                              previousScore: defaults.double(forKey: Results.scoreKey))
-        result.save(to: defaults)
+    }
+
+    private func finishRound() {
+        let result = roundStats(seconds: score.seconds)
+        result.save(to: .standard)
         results = result
     }
 
@@ -975,6 +1136,11 @@ final class MainScene: SKScene {
         let endsAt: TimeInterval
         let final: Bool
         let frenzyDuration: TimeInterval?
+        var power: Power? = nil
+        var powerEnd: Double = 0
+        var powerDuration: Double = 0
+        var dodgePulse = 0
+        var plainDodge = false
 
         func frenzyFill(at elapsed: TimeInterval) -> Double {
             guard !final, stage == .frenzy, let duration = frenzyDuration, duration > 0 else { return 0 }
@@ -984,6 +1150,8 @@ final class MainScene: SKScene {
 
     var onScore: ((ScoreDisplay) -> Void)?
     private var lastDisplay: ScoreDisplay?
+    private var dodgePulse = 0
+    private var plainDodge = false
     private var nearMissUntil: TimeInterval { score.combo.map { $0.lastMiss + 1.43 } ?? 0 }
     private var score = RoundScore()
     private var pacing = Pacing()
@@ -1012,7 +1180,8 @@ final class MainScene: SKScene {
             if pacing.stage == .frenzy && score.cleanFrenzy {
                 progress.perfectFrenzies += 1
                 if progress.perfectFrenzies == 2 { onAchievement?(.doublePerfect) }
-                score.points += 250
+                powers.frenzyBonus = Int(250 * powers.multiplier(boundary))
+                score.points += Double(powers.frenzyBonus)
                 sound(.perfectFrenzy)
                 milestone.notificationOccurred(.success)
                 score.bonusUntil = boundary + 2
@@ -1051,11 +1220,17 @@ final class MainScene: SKScene {
                 CGVector(dx: -Self.tapSpeed * offset.x / length, dy: -Self.tapSpeed * offset.y / length)
         }
 
+        mutating func bounceFromBottom() {
+            point.y = Self.ry
+            velocity.dy = Self.tapSpeed * 0.65
+        }
+
         // Both the real balloon and the launch prediction use this same step.
-        mutating func step(_ bounds: CGSize) -> Bool {
+        mutating func step(_ bounds: CGSize, feather: Bool = false) -> Bool {
             let dt = Self.dt
             velocity.dx *= exp(-1.65 * dt)
-            velocity.dy = -32 + (velocity.dy + 32) * exp(-1.65 * dt)
+            let drift: CGFloat = feather ? -16 : -32
+            velocity.dy = drift + (velocity.dy - drift) * exp(-1.65 * dt)
             point.x += velocity.dx * dt
             point.y += velocity.dy * dt
             if point.x <= Self.rx || point.x >= bounds.width - Self.rx {
@@ -1090,7 +1265,317 @@ final class MainScene: SKScene {
         let xScale, yScale, alpha, speed: CGFloat
     }
 
+    enum Power: String, Codable, CaseIterable {
+        case shield = "Bubble shield", freeze = "Freeze", heart = "Extra life"
+        case black = "Invincible", feather = "Feather", double = "Double points"
+
+        // Keep the stored raw values compatible with saved rounds.
+        var title: String {
+            switch self {
+            case .shield: return "Shields Up!"
+            case .freeze: return "Mr. Freeze"
+            case .heart: return "Back from the Dead"
+            case .black: return "Explosive Touch"
+            case .feather: return "Feather Touch"
+            case .double: return "Seeing Double"
+            }
+        }
+
+        var introKey: String { "Floatoon.powerIntro." + rawValue }
+        var isTimed: Bool { self != .heart && self != .shield }
+
+        var explanation: String {
+            switch self {
+            case .shield: return "Block one projectile hit or one bounce off the bottom without losing a life. The shield lasts until you use it."
+            case .freeze: return "Projectiles move at half speed. Your balloon still moves at full speed."
+            case .heart: return "Get one life back immediately, up to three lives."
+            case .black: return "Your black balloon bounces off the bottom. Steer into projectiles to blow them up."
+            case .feather: return "Your balloon drifts down at half speed, giving you more time between taps."
+            case .double: return "Double your points, including near misses and survival rewards. During frenzy, that’s 4× normal points."
+            }
+        }
+
+        func iconColor(dark: Bool) -> UIColor {
+            if !dark {
+                switch self {
+                case .heart: return FloatoonArt.ui(0xB43849)
+                case .freeze: return FloatoonArt.ui(0x166799)
+                case .feather: return FloatoonArt.ui(0x386836)
+                default: return tint
+                }
+            }
+            switch self {
+            case .shield: return FloatoonArt.ui(0xB6BCFF)
+            case .freeze: return FloatoonArt.ui(0x81DAFF)
+            case .heart: return FloatoonArt.ui(0xFF9395)
+            case .black: return tint
+            case .feather: return FloatoonArt.ui(0xAFE396)
+            case .double: return FloatoonArt.ui(0xFFCF83)
+            }
+        }
+
+        // A custom template keeps the same silhouette in SpriteKit and SwiftUI.
+        static let plume = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).image { context in
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: 7, y: 32))
+            path.addCurve(to: CGPoint(x: 37, y: 3), controlPoint1: CGPoint(x: 6, y: 14), controlPoint2: CGPoint(x: 22, y: 1))
+            for (x,y) in [(36,13),(28,17),(35,16),(32,22),(23,25),(30,25)] {
+                path.addLine(to: CGPoint(x: x, y: y))
+            }
+            path.addQuadCurve(to: CGPoint(x: 7, y: 32), controlPoint: CGPoint(x: 23, y: 34))
+            path.close()
+            path.fill()
+            let shaft = UIBezierPath()
+            shaft.move(to: CGPoint(x: 3, y: 37))
+            shaft.addQuadCurve(to: CGPoint(x: 30, y: 9), controlPoint: CGPoint(x: 16, y: 20))
+            shaft.lineCapStyle = .round
+            shaft.lineWidth = 6
+            context.cgContext.setBlendMode(.clear)
+            shaft.stroke()
+            context.cgContext.setBlendMode(.normal)
+            shaft.lineWidth = 2.7
+            shaft.stroke()
+        }.withRenderingMode(.alwaysTemplate)
+
+        static let borderDelay = 1.5
+        var legacyDuration: Double {
+            switch self {
+            case .freeze, .black: return 5
+            case .feather: return 8
+            case .double: return 10
+            default: return 0
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .shield: return "shield.fill"
+            case .freeze: return "snowflake"
+            case .heart: return "heart.fill"
+            case .black: return "balloon.fill"
+            case .feather: return "feather"
+            case .double: return "2.circle.fill"
+            }
+        }
+        var tint: UIColor {
+            switch self {
+            case .shield: return FloatoonArt.ui(0x5262AC)
+            case .freeze: return FloatoonArt.ui(0x237DB7)
+            case .heart: return FloatoonArt.coral(false)
+            case .black: return FloatoonArt.ui(0x161722)
+            case .feather: return FloatoonArt.ui(0x527949)
+            case .double: return FloatoonArt.ui(0xA55A19)
+            }
+        }
+    }
+
+    private struct Powers: Codable {
+        var next = Double.random(in: 30...60)
+        var pickup: Power?
+        var pickupDuration: Double?
+        var explosion: NearMissCombo?
+        static let fallTime = 15.0
+        static let starRadius: CGFloat = 14.85
+        var fallAge: Double?
+        var born = 0.0
+        var anchor = CGPoint.zero
+        var shield = false
+        var active: Power?
+        var duration: Double? // Older saves only recorded the expiration time.
+        var activeDuration: Double { duration ?? active?.legacyDuration ?? 0 }
+        var until = 0.0
+        var last: Power?
+        var noticeUntil = 0.0
+        var encounterBonus = 200
+        var frenzyBonus = 250
+
+        func multiplier(_ time: Double) -> Double {
+            active == .double && time < until ? 2 : 1
+        }
+    }
+    private var powers = Powers()
+    private var token: SKSpriteNode?
+    private var freezeSkip = false
+    private lazy var blackTexture = SKTexture(image: BalloonStyle.red.image(false, black: true))
+
+    var onPowerIntro: ((Power, Int?) -> Void)?
+
+    private func pickupTexture(_ item: Power) -> SKTexture {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 54, height: 54)).image { _ in
+            let center = CGPoint(x: 27, y: 28.5)
+            let star = UIBezierPath()
+            for i in 0..<10 {
+                let angle = CGFloat(i) * .pi / 5 - .pi / 2
+                let radius: CGFloat = i.isMultiple(of: 2) ? 24 : 14.5
+                let point = CGPoint(x: center.x + cos(angle) * radius, y: center.y + sin(angle) * radius)
+                if i == 0 { star.move(to: point) } else { star.addLine(to: point) }
+            }
+            star.close()
+            star.lineJoinStyle = .round
+            (darkAppearance ? FloatoonArt.boostOrange : FloatoonArt.ui(0xA34B16)).setStroke()
+            star.lineWidth = 7
+            star.stroke()
+            FloatoonArt.boostOrange.setFill()
+            star.fill()
+            FloatoonArt.boostOrange.setStroke()
+            star.lineWidth = 4
+            star.stroke()
+
+            if item == .double {
+                let label = "2×" as NSString
+                let base = UIFont.systemFont(ofSize: 17, weight: .heavy)
+                let font = UIFont(descriptor: base.fontDescriptor.withDesign(.rounded) ?? base.fontDescriptor, size: 17)
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: font, .foregroundColor: FloatoonArt.ui(0x70390E)
+                ]
+                let size = label.size(withAttributes: attributes)
+                label.draw(at: CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2), withAttributes: attributes)
+                return
+            }
+            let config = UIImage.SymbolConfiguration(pointSize: 24, weight: .bold)
+            guard let icon = item == .feather ? Power.plume : UIImage(systemName: item.symbol, withConfiguration: config) else { return }
+            let scale: CGFloat = (item == .feather ? 25 : 22) / max(icon.size.width, icon.size.height)
+            let w = icon.size.width * scale, h = icon.size.height * scale
+            let box = CGRect(x: center.x - w/2, y: center.y - h/2, width: w, height: h)
+            icon.withTintColor(item.iconColor(dark: false), renderingMode: .alwaysOriginal).draw(in: box)
+        }
+        return SKTexture(image: image)
+    }
+
+    private func showPickup(_ item: Power) {
+        let sprite = SKSpriteNode(texture: pickupTexture(item))
+        sprite.size = CGSize(width: 2 * Powers.starRadius, height: 2 * Powers.starRadius)
+        sprite.zPosition = -0.6
+        addChild(sprite)
+        token = sprite
+    }
+
+    private func removePickup() {
+        powers.pickupDuration = nil
+        powers.pickup = nil
+        token?.removeFromParent()
+        token = nil
+    }
+
+    private func updatePowers(at time: Double, delta: Double = 0) {
+        if powers.active != nil && time >= powers.until {
+            powers.active = nil
+            refreshBalloon()
+        }
+        guard !testing, rotation.active == nil, !rotation.draining,
+              pacing.stage == .normal || pacing.stage == .frenzy else {
+            removePickup()
+            return
+        }
+        if powers.pickup == .heart && lives.count == 3 { removePickup() }
+        if time >= powers.next && powers.pickup == nil && phase == .flying &&
+            pacing.endsAt - time > Powers.fallTime + 0.25 {
+            let options = Power.allCases.filter {
+                ($0 != .heart || lives.count < 3) && ($0 != .shield || !powers.shield) && $0 != powers.last
+            }
+            powers.pickup = options.randomElement()
+            powers.born = time
+            powers.next = time + .random(in: 30...60)
+            powers.fallAge = 0
+            // Pick a different third of the sky each time, then vary the entry within it.
+            let previous = Int(powers.anchor.x * 3)
+            let lane = powers.anchor == .zero ? Int.random(in: 0...2) : (previous + Int.random(in: 1...2)) % 3
+            let x = (CGFloat(lane) + CGFloat.random(in: 0.22...0.78)) / 3
+            powers.anchor = CGPoint(x: x, y: 1)
+        }
+        guard let item = powers.pickup else { return }
+        if item.isTimed && powers.pickupDuration == nil {
+            powers.pickupDuration = Double(Int.random(in: 20...40))
+        }
+        // Use frame time for motion between timer ticks. Save the age for paused rounds.
+        let age = (powers.fallAge ?? max(0, time - powers.born)) + delta
+        powers.fallAge = age
+        guard age < Powers.fallTime else { removePickup(); return }
+        if token == nil { showPickup(item) }
+        let radius = Powers.starRadius
+        let sway = min(18, size.width * 0.05) * sin(age * 1.45 + powers.anchor.x * 6)
+        let x = min(size.width - radius, max(radius, powers.anchor.x * size.width + sway))
+        let y = size.height + radius - (size.height + 2 * radius) * age / Powers.fallTime
+        token?.position = CGPoint(x: x, y: y)
+    }
+
+    private func collectPower(at time: Double) {
+        guard let item = powers.pickup, (item != .heart || lives.count < 3), let point = token?.position,
+              hypot((point.x-flight.point.x)/(Flight.rx + Powers.starRadius),
+                    (point.y-flight.point.y)/(Flight.ry + Powers.starRadius)) <= 1 else { return }
+        let duration = powers.pickupDuration
+        removePickup()
+        activate(item, at: time, duration: duration)
+    }
+
+    private func activate(_ item: Power, at time: Double, duration planned: Double? = nil) {
+        sound(.pickup)
+        powers.last = item
+        powers.noticeUntil = time + 1.15
+        switch item {
+        case .heart: addLife()
+        case .shield: powers.shield = true
+        default:
+            powers.explosion = nil
+            powers.active = item
+            let duration = planned ?? Double(Int.random(in: 20...40))
+            powers.duration = duration
+            powers.until = time + duration
+            powers.next = max(powers.next, powers.until)
+        }
+        refreshBalloon()
+        milestone.notificationOccurred(.success)
+        updateScoreDisplay()
+        saveRound()
+    }
+
+    private func absorb(_ index: Int) -> Bool {
+        let invincible = powers.active == .black
+        guard invincible || powers.shield else { return false }
+        let shot = shots.remove(at: index)
+        if invincible { sound(.pop) }
+        if invincible && shot.awarded != .nearMiss {
+            // Use the pass scoring rules without recording a collision as a dodge.
+            let special = rotation.active?.type
+            var award = RoundScore()
+            award.combo = [score.combo, powers.explosion].compactMap { $0 }.max { $0.lastMiss < $1.lastMiss }
+            if shot.awarded == nil || shot.awarded == .suppressed {
+                if let special { award.points += special.points }
+                else { award.dodge(shot.kind, stage: pacing.stage) }
+            }
+            award.nearMiss(at: elapsedTime(), stage: pacing.stage, special: special)
+            score.points += award.points
+            powers.explosion = award.combo
+            powers.explosion?.points = Int(award.points)
+        }
+        let point = shot.node.position
+        shot.node.removeFromParent()
+        if !invincible {
+            powers.shield = false
+            refreshBalloon()
+        }
+        let reduced = UIAccessibility.isReduceMotionEnabled
+        burstRing(in: self, at: point, color: invincible ? .orange : Power.shield.tint,
+                  radius: 11, delay: 0, reduced: reduced)
+        guard invincible && !reduced else { return true }
+        for i in 0..<10 {
+            let angle = CGFloat(i) * .pi / 5
+            let chip = SKShapeNode(rectOf: CGSize(width: 9, height: 5), cornerRadius: 2)
+            chip.strokeColor = .clear
+            chip.fillColor = FloatoonArt.ui([0xF7BD5B, 0xDB6137, 0x35374B][i % 3])
+            chip.zRotation = angle
+            chip.zPosition = 3
+            chip.position = point
+            addChild(chip)
+            let distance = CGFloat.random(in: 22...52)
+            let move = SKAction.moveBy(x: cos(angle)*distance, y: sin(angle)*distance, duration: 0.32)
+            move.timingMode = .easeOut
+            chip.run(.sequence([.group([move, .scale(to: 0, duration: 0.32)]), .removeFromParent()]))
+        }
+        return true
+    }
+
     private struct Checkpoint: Codable {
+        var powers: Powers? = nil
         let bounds: CGSize
         let elapsed, nextLife, nextLaunch: TimeInterval
         let pacing: Pacing?
@@ -1112,16 +1597,17 @@ final class MainScene: SKScene {
     }
 
     func saveRound() {
-        guard practice == nil, checkedForSave, !lives.isEmpty, phase == .flying || phase == .popping else { return }
+        guard !testing, checkedForSave, !lives.isEmpty, phase == .flying || phase == .popping else { return }
         let elapsed = elapsedTime()
         advanceRound(to: elapsed)
+        creditCollection()
         var savedFlight = flight
         var delays = cooldown
         if phase == .popping {
             // The life has been deducted. Resume at the next balloon, not mid-burst.
             let point = flight.point.y < size.height * 0.30 ?
                 CGPoint(x: size.width / 2, y: size.height * 0.61) : flight.point
-            savedFlight = Flight(point: point)
+            savedFlight = Flight(point: droneRespawn ?? point)
             for (i, kind) in Kind.allCases.enumerated() {
                 delays[kind] = elapsed + 2.2 + Double(i) * 0.9
             }
@@ -1133,9 +1619,11 @@ final class MainScene: SKScene {
                       nearMiss: shot.nearMiss, dodged: shot.dodged, awarded: shot.awarded,
                       guidance: shot.guidance, verticalTravel: shot.verticalTravel)
         }
-        let state = Checkpoint(bounds: playfield, elapsed: elapsed, nextLife: nextLifeAt,
-                               nextLaunch: nextLaunchTime, pacing: pacing, score: score, progress: progress,
-                               lifeCount: lives.count, color: colorIndex, flight: savedFlight,
+        var savedProgress = progress
+        if phase == .popping { savedProgress.lifeStart = elapsed }
+        let state = Checkpoint(powers: powers, bounds: playfield, elapsed: elapsed, nextLife: nextLifeAt,
+                               nextLaunch: nextLaunchTime, pacing: pacing, score: score, progress: savedProgress,
+                               lifeCount: lives.count, color: 0, flight: savedFlight,
                                cooldown: delays, shots: projectiles, rotation: rotation, clouds: clouds.map(\.state))
         do {
             try FileManager.default.createDirectory(at: Self.saveURL.deletingLastPathComponent(),
@@ -1147,6 +1635,24 @@ final class MainScene: SKScene {
 
     private func restoreIfReady() {
         guard !checkedForSave, balloon.parent != nil, let onRestore else { return }
+        if let powerTest {
+            guard phase == .ready else { return }
+            checkedForSave = true
+            if powerTest == .heart { lives.removeLast().removeFromParent() }
+            launchBalloon(offset: .zero)
+            nextLaunchTime = 0.5
+            cooldown[.bird] = 0.5
+            let planned = powerTest.isTimed ? Int.random(in: 20...40) : nil
+            run(.sequence([.wait(forDuration: 0.05), .run { [weak self] in
+                if !UserDefaults.standard.bool(forKey: powerTest.introKey + ".test") {
+                    self?.onPowerIntro?(powerTest, planned)
+                }
+            }, .wait(forDuration: powerTest == .heart ? 0.8 : 0.15), .run { [weak self] in
+                guard let self, phase == .flying else { return }
+                activate(powerTest, at: elapsedTime(), duration: planned.map { Double($0) })
+            }]))
+            return
+        }
         if let practice {
             guard phase == .ready else { return }
             let start = 1.5
@@ -1167,11 +1673,12 @@ final class MainScene: SKScene {
         gameplayActive = false
         phase = .flying
         message.isHidden = true
-        colorIndex = state.color
+        powers = state.powers ?? Powers(next: state.elapsed + .random(in: 30...60))
         showBalloon(at: state.flight.point)
         flight = state.flight
         while lives.count > state.lifeCount { lives.removeLast().removeFromParent() }
         progress = state.progress ?? RunProgress()
+        if progress.lifeStart == nil { progress.lifeStart = state.elapsed }
         if progress.bestCombo == nil {
             progress.bestCombo = state.score?.combo?.multiplier ?? (progress.closeCalls > 0 ? 1 : 0)
         }
@@ -1256,7 +1763,11 @@ final class MainScene: SKScene {
         positionHUD()
         updateAnnouncements(at: state.elapsed)
         updateScoreDisplay()
+        updatePowers(at: state.elapsed)
         onRestore(state.elapsed)
+        if let item = powers.pickup, !UserDefaults.standard.bool(forKey: item.introKey) {
+            onPowerIntro?(item, powers.pickupDuration.map { Int($0) })
+        }
     }
 
     private func applyPlayfieldSize() {
@@ -1305,12 +1816,32 @@ final class MainScene: SKScene {
         }
     }
 
+    // A fixed starting balance makes restored checkpoints idempotent.
+    private func creditCollection() {
+        guard !testing, score.points > 0 else { return }
+        let defaults = UserDefaults.standard
+        let previous = defaults.double(forKey: BalloonStyle.pointsKey)
+        let total = (score.collectionBase ?? 0) + score.points
+        guard total > previous else { return }
+        defaults.set(total, forKey: BalloonStyle.pointsKey)
+        for item in BalloonStyle.allCases where previous < Double(item.cost) && total >= Double(item.cost) {
+            pendingRewards.append((GameplayNotice(.unlock, item.rawValue + " balloon", "balloon.fill", "Unlocked"), nil))
+        }
+    }
+
     private func updateScoreDisplay() {
-        let display: ScoreDisplay = phase == .ready ? .ready : ScoreDisplay(
+        var display: ScoreDisplay = phase == .ready ? .ready : ScoreDisplay(
             points: score.points, stage: pacing.stage, endsAt: pacing.endsAt,
             final: lives.isEmpty,
-            frenzyDuration: pacing.frenzyDuration)
+            frenzyDuration: pacing.frenzyDuration, power: powers.active, powerEnd: powers.until,
+            powerDuration: powers.activeDuration)
+        display.dodgePulse = dodgePulse
+        display.plainDodge = plainDodge
         guard display != lastDisplay else { return }
+        if display.points != lastDisplay?.points {
+            creditCollection()
+            if display.points >= 1000 && (lastDisplay?.points ?? 0) < 1000 { onAchievement?(.fourFigures) }
+        }
         lastDisplay = display
         onScore?(display)
     }
@@ -1421,14 +1952,17 @@ final class MainScene: SKScene {
         let delta = max(0, elapsed - (lastRewardTime ?? elapsed))
         lastRewardTime = nil
         var primary: GameplayNotice?
-        if pacing.stage == .anticipation {
+        if let item = powers.last, elapsed < powers.noticeUntil {
+            let detail = item == powers.active ? String(Int(powers.activeDuration)) + "s" : (item == .heart ? "+1" : "1 hit")
+            primary = GameplayNotice(.reward, item.title, item.symbol, detail)
+        } else if pacing.stage == .anticipation {
             primary = .frenzy
         } else if let event = rotation.active, elapsed < event.start + 0.5 {
             primary = GameplayNotice(.mode, event.type.title, event.type.symbol)
         } else if elapsed < rotation.perfectUntil {
-            primary = .perfect
+            primary = GameplayNotice(.reward, "Perfect encounter", "trophy.fill", "+" + String(powers.encounterBonus))
         } else if elapsed < score.bonusUntil && pacing.stage == .relief {
-            primary = GameplayNotice(.reward, "Perfect frenzy", "trophy.fill", "+250")
+            primary = GameplayNotice(.reward, "Perfect frenzy", "trophy.fill", "+" + String(powers.frenzyBonus))
         } else if elapsed < breatherUntil && pacing.stage == .breather {
             primary = .breather
         } else if let (reward, cue) = pendingRewards.first {
@@ -1450,17 +1984,21 @@ final class MainScene: SKScene {
         let shakes = primary == .frenzy && remaining > 1.1 && gameplayActive &&
             !UIAccessibility.isReduceMotionEnabled
         announcement.position.x = shakes ? 2.5 * sin(CACurrentMediaTime() * 2 * .pi * 12) : 0
-        let combo = elapsed < nearMissUntil ? score.combo : nil
+        let combo = powers.active != .black && elapsed < nearMissUntil ? score.combo : nil
         // Start on approach. Only a confirmed pass earns points and a banner.
-        let approaching = elapsed >= (rotation.active?.safeUntil ?? 0) &&
-            shots.contains { $0.nearMiss && $0.awarded != .nearMiss }
+        let approaching = powers.active != .black && elapsed >= (rotation.active?.safeUntil ?? 0) &&
+            shots.contains { $0.nearMiss && ($0.awarded == nil || $0.awarded == .dodge) }
         let level = approaching ? score.nextMultiplier(at: elapsed) : combo?.multiplier
         if let level, gameplayActive, phase == .flying, elapsed - lastPassFeedback >= 0.14 {
             lastPassFeedback = elapsed
             passImpact.impactOccurred(intensity: 1.2 * (0.25 + 0.1 * CGFloat(level)))
             if approaching || elapsed + 0.14 < nearMissUntil { passImpact.prepare() }
         }
-        let activity = combo.map { GameplayNotice.nearMiss($0.multiplier, points: $0.points) }
+        var activity = combo.map { GameplayNotice.nearMiss($0.multiplier, points: $0.points) }
+        if let hit = powers.explosion, elapsed < hit.lastMiss + 1.2, hit.lastMiss >= (combo?.lastMiss ?? -1) {
+            let suffix = hit.multiplier > 1 ? "  \(hit.multiplier)×" : ""
+            activity = GameplayNotice(.activity, "Exploded!" + suffix, "burst.fill", "+\(hit.points ?? 0)")
+        }
         showAnnouncement(activity, on: nearMissLabel, y: primary == nil ? 0 : 52,
                          refresh: combo?.lastMiss != lastMissShown)
         lastMissShown = combo?.lastMiss
@@ -1468,7 +2006,15 @@ final class MainScene: SKScene {
 
     private func awardSurvival(to elapsed: TimeInterval) {
         let before = score.points
+        let prior = score.seconds
         score.survive(to: elapsed, stage: pacing.stage)
+        if powers.multiplier(elapsed) == 2 { score.points += score.points - before }
+        if prior < 30 && score.seconds >= 30 { onAchievement?(.firstFlight) }
+        if prior < 600 && score.seconds >= 600 { onAchievement?(.highFlyer) }
+        if phase == .flying && (progress.longestLife ?? 0) < 90 {
+            progress.recordLife(until: elapsed)
+            if (progress.longestLife ?? 0) >= 90 { onAchievement?(.steadyHand) }
+        }
         let earned = Int(score.points - before)
         // At a five-minute unlock or life reward the HUD already counts the
         // survival points. Keep the brief notification window for the milestone.
@@ -1493,6 +2039,7 @@ final class MainScene: SKScene {
         guard balloon.parent == nil else { return }
         playfield = size
         prepareSounds()
+        _ = music
         setupSky()
         setupAnnouncements()
         balloon.alpha = 0.8
@@ -1506,9 +2053,14 @@ final class MainScene: SKScene {
     }
 
     private func prepare() {
+        removePickup()
+        droneRespawn = nil
+        powers = Powers()
+        freezeSkip = false
         players.values.forEach { $0.stop() }
         results = nil
         progress = RunProgress()
+        progress.lifeStart = 0
         lastPassFeedback = -Double.infinity
         pendingRewards.removeAll()
         rewardTime = 0
@@ -1520,13 +2072,14 @@ final class MainScene: SKScene {
         onReset?()
         lifeRow.removeAllChildren()
         lives.removeAll()
+        music.quiet(0.2)
         phase = .ready
-        colorIndex = 0
+        style = .selected
         clearShots()
         cooldown.removeAll()
         nextLaunchTime = 0
         pacing = Pacing()
-        score = RoundScore()
+        score = RoundScore(collectionBase: UserDefaults.standard.double(forKey: BalloonStyle.pointsKey))
         updateAnnouncements(at: 0)
         updateScoreDisplay()
         showAnnouncement(GameplayNotice(.prompt, "Tap the balloon to start", "hand.tap.fill"), on: message)
@@ -1559,48 +2112,52 @@ final class MainScene: SKScene {
         string.addCurve(to: CGPoint(x: 1, y: -78), controlPoint1: CGPoint(x: -11, y: -54), controlPoint2: CGPoint(x: 12, y: -61))
         let thread = SKShapeNode(path: string.cgPath)
         thread.name = "thread"
-        thread.strokeColor = balloonColor
+        thread.strokeColor = threadColor
         thread.lineWidth = 1.6
         balloon.addChild(thread)
         thread.run(.repeatForever(.sequence([.rotate(byAngle: 0.08, duration: 1), .rotate(byAngle: -0.08, duration: 1)])))
-        let sprite = SKSpriteNode(texture: matteBalloonTexture(color: balloonColor))
+        let sprite = SKSpriteNode(texture: (powers.active == .black ? blackTexture : texture(for: style)))
         sprite.name = "body"
         sprite.position.y = -4
         balloon.addChild(sprite)
+        refreshBalloon()
         if phase == .ready {
             for _ in 0..<3 { addLife() }
         }
     }
 
-    private func matteBalloonTexture(color: UIColor) -> SKTexture {
-        if let cached = balloonTextures[color] { return cached }
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 66, height: 88)).image { _ in
-            let path = UIBezierPath()
-            path.move(to: CGPoint(x: 33, y: 79))
-            path.addCurve(to: CGPoint(x: 1, y: 34), controlPoint1: CGPoint(x: 16, y: 76), controlPoint2: CGPoint(x: 1, y: 54))
-            path.addCurve(to: CGPoint(x: 65, y: 34), controlPoint1: CGPoint(x: 1, y: -10), controlPoint2: CGPoint(x: 65, y: -10))
-            path.addCurve(to: CGPoint(x: 33, y: 79), controlPoint1: CGPoint(x: 65, y: 54), controlPoint2: CGPoint(x: 50, y: 76))
-            path.close()
-            color.setFill()
-            path.fill()
-            let highlight = UIBezierPath()
-            highlight.move(to: CGPoint(x: 21, y: 12))
-            highlight.addQuadCurve(to: CGPoint(x: 12, y: 51), controlPoint: CGPoint(x: 13, y: 28))
-            highlight.addQuadCurve(to: CGPoint(x: 21, y: 12), controlPoint: CGPoint(x: 3, y: 25))
-            highlight.close()
-            UIColor.white.withAlphaComponent(0.23).setFill()
-            highlight.fill()
-            let knot = UIBezierPath()
-            knot.move(to: CGPoint(x: 33, y: 76))
-            knot.addLine(to: CGPoint(x: 27, y: 86))
-            knot.addLine(to: CGPoint(x: 39, y: 86))
-            knot.close()
-            color.setFill()
-            knot.fill()
-        }
-        let texture = SKTexture(image: image)
-        balloonTextures[color] = texture
+    private func texture(for style: BalloonStyle) -> SKTexture {
+        if let cached = balloonTextures[style] { return cached }
+        let texture = SKTexture(image: style.image(darkAppearance))
+        balloonTextures[style] = texture
         return texture
+    }
+
+    private func updateHalo() {
+        balloon.childNode(withName: "halo")?.removeFromParent()
+        guard powers.active != .black, let image = style.halo else { return }
+        let halo = SKSpriteNode(texture: SKTexture(image: image))
+        halo.name = "halo"
+        halo.zPosition = -0.25 // Behind the body and incoming shots.
+        balloon.addChild(halo)
+    }
+
+    func refreshBalloon() {
+        style = .selected
+        balloon.alpha = powers.active == .black ? 1 : 0.8
+        updateHalo()
+        balloon.childNode(withName: "shield")?.removeFromParent()
+        if powers.shield {
+            let bubble = SKShapeNode(circleOfRadius: 47)
+            bubble.name = "shield"
+            bubble.lineWidth = 3
+            bubble.strokeColor = .white
+            bubble.fillColor = Power.shield.tint.withAlphaComponent(0.15)
+            bubble.zPosition = -0.1
+            balloon.addChild(bubble)
+        }
+        (balloon.childNode(withName: "body") as? SKSpriteNode)?.texture = (powers.active == .black ? blackTexture : texture(for: style))
+        (balloon.childNode(withName: "thread") as? SKShapeNode)?.strokeColor = threadColor
     }
 
     private func addLife() {
@@ -1739,17 +2296,31 @@ final class MainScene: SKScene {
         guard phase == .flying || phase == .popping else { return }
         if !lives.isEmpty {
             advanceRound(to: elapsedTime())
+            let previousAge = powers.pickup == nil ? 0 : powers.fallAge ?? 0
+            let delta = max(0, currentTime - (lastTime ?? currentTime))
+            updatePowers(at: elapsedTime(), delta: delta)
+            if previousAge < 0.5, (powers.fallAge ?? 0) >= 0.5, let item = powers.pickup, let onPowerIntro,
+               !UserDefaults.standard.bool(forKey: item.introKey) {
+                onPowerIntro(item, powers.pickupDuration.map { Int($0) })
+                return
+            }
         }
-        defer { updateAnnouncements(at: elapsedTime()) }
+        defer {
+            updateAnnouncements(at: elapsedTime())
+            trackSounds()
+        }
         checkRewards()
-        if practice == nil && elapsedTime() - lastSave >= 1 { saveRound() }
+        if !testing && elapsedTime() - lastSave >= 1 { saveRound() }
         guard phase == .flying, let lastTime else { return }
+        if musicEnabled {
+            music.update(elapsedTime(), stage: pacing.stage, special: rotation.active != nil)
+        }
         remainder += min(0.1, max(0, currentTime - lastTime))
         while remainder >= Flight.dt && phase == .flying {
             remainder -= Flight.dt
             let previousBalloon = flight.point
             let incoming = flight.velocity
-            let alive = flight.step(size)
+            let alive = flight.step(size, feather: powers.active == .feather)
             if incoming.dx * flight.velocity.dx < 0 {
                 deformBalloon(contact: CGPoint(x: incoming.dx < 0 ? -1 : 1, y: 0), impactSpeed: abs(incoming.dx))
             } else if incoming.dy > 0 && flight.velocity.dy < 0 && flight.point.y == size.height - Flight.ry {
@@ -1757,8 +2328,22 @@ final class MainScene: SKScene {
             }
             balloon.position = flight.point
             if !alive {
-                pop()
-                return
+                guard powers.active == .black || powers.shield else {
+                    pop()
+                    return
+                }
+                if powers.active != .black {
+                    powers.shield = false
+                    refreshBalloon()
+                }
+                flight.bounceFromBottom()
+                balloon.position = flight.point
+                deformBalloon(contact: CGPoint(x: 0, y: -1), impactSpeed: abs(incoming.dy))
+            }
+            collectPower(at: elapsedTime())
+            if powers.active == .freeze {
+                freezeSkip.toggle()
+                if freezeSkip { continue }
             }
             advanceShots(previousBalloon: previousBalloon)
         }
@@ -1766,8 +2351,15 @@ final class MainScene: SKScene {
     }
 
     private func awardPass(_ shot: inout Shot) {
+        if powers.active == .black {
+            if shot.awarded == nil { shot.awarded = .suppressed }
+            return
+        }
         let before = score.points
         if shot.awarded == nil {
+            if !shot.nearMiss { score.combo = nil }
+            plainDodge = !shot.nearMiss
+            dodgePulse += 1
             shot.awarded = .dodge
             if let type = rotation.active?.type {
                 score.points += type.points
@@ -1779,13 +2371,18 @@ final class MainScene: SKScene {
                 for milestone in progress.dodge(shot.kind) { onAchievement?(milestone) }
             }
         }
+        let factor = powers.multiplier(elapsedTime())
+        if factor == 2 { score.points += score.points - before }
         if shot.nearMiss && shot.awarded == .dodge {
+            let beforeBonus = score.points
             shot.awarded = .nearMiss
-            sound(.perfectFrenzy)
+            sound(.nearMiss)
             score.nearMiss(at: elapsedTime(), stage: pacing.stage, special: rotation.active?.type)
+            if factor == 2 { score.points += score.points - beforeBonus }
             let earned = Int(score.points - before)
             score.combo?.points = earned
             progress.bestCombo = max(progress.bestCombo ?? 0, score.combo?.multiplier ?? 1)
+            if score.combo?.multiplier == 3 { onAchievement?(.hatTrick) }
             progress.closeCalls += 1
             if progress.closeCalls == 3 { onAchievement?(.closeCalls) }
         }
@@ -1798,6 +2395,9 @@ final class MainScene: SKScene {
             var shot = shots[index]
             let kind = shot.kind
             let previousPoint = shot.node.position
+            if let event = rotation.active, event.type == .drone, elapsed < event.safeUntil - 1.5 {
+                continue
+            }
             if let type = rotation.active?.type { steer(&shot, type: type) }
             let point = shot.position(at: shot.age + Flight.dt)
             shot.age += Flight.dt
@@ -1836,6 +2436,7 @@ final class MainScene: SKScene {
             let radius = 12 * kind.sizeScale(for: rotation.active?.type)
             let hitX = Flight.rx + radius, hitY = Flight.ry + radius
             if hypot(dx / hitX, dy / hitY) <= 1 {
+                if absorb(index) { continue }
                 pop()
                 return
             }
@@ -1843,6 +2444,12 @@ final class MainScene: SKScene {
                 if !shot.dodged { passImpact.prepare(); popImpact.prepare() }
                 shot.dodged = true
                 shot.nearMiss = hypot(dx / (hitX + 15), dy / (hitY + 15)) <= 1
+            }
+            // A close approach during Explosive Touch stays ineligible even if
+            // the boost expires before the projectile starts moving away.
+            if powers.active == .black && shot.dodged {
+                if shot.awarded == nil { shot.awarded = .suppressed }
+                if shot.awarded == .dodge { shot.nearMiss = false }
             }
             // Compare relative positions so a tap that moves the balloon away also counts.
             // A second approach can upgrade a dodge, but never repeat the base award.
@@ -1920,6 +2527,9 @@ final class MainScene: SKScene {
         let edgeTime = kind.timeFraction(for: 40 / distance)
         let color = Int.random(in: palette.indices)
         let node = makeShot(kind, colorIndex: color)
+        let explosive = powers.active == .black && elapsed < powers.until
+        let clearance = Flight.ry + kind.clearanceRadius + (explosive ? CGFloat.random(in: 8...55) : 0)
+        let preferAbove = explosive && Bool.random()
         var prediction = flight
         var predicted = [flight.point]
         var landed = false
@@ -1935,7 +2545,13 @@ final class MainScene: SKScene {
             case 2: slopes = (1...12).map { -CGFloat($0) * 0.14 - .random(in: 0...0.12) }
             default: slopes = [-0.20, -0.10, 0, 0.10, 0.20]
             }
-            for slope in slopes.shuffled() {
+            var candidates = slopes.shuffled()
+            if explosive && region.band == 1 {
+                // Keep side entry, but allow a steeper intercept near the ceiling or floor.
+                let steep = (1...20).map { CGFloat($0) * 0.15 + 0.2 }
+                candidates += steep.flatMap { [$0, -$0] }.shuffled()
+            }
+            for slope in candidates {
                 let rise = slope * distance
                 // Rotate the nominal crossing without speeding up steep shots.
                 // Preserve the plane's glide relative to its new line of travel.
@@ -1944,33 +2560,64 @@ final class MainScene: SKScene {
                 func yOffset(_ u: CGFloat) -> CGFloat { travel * kind.progress(u) + kind.rise(u) }
                 let target: CGPoint
                 let aimTime: CGFloat
-                if kind == .plane {
+                if kind == .plane && !explosive {
                     target = flight.point
                     aimTime = kind.timeFraction(for: (target.x - startX) / span)
                 } else {
                     // Reuse the natural balloon trajectory across candidate angles.
                     var crossing: (CGFloat, CGPoint)?
+                    var above = -CGFloat.infinity
+                    var below = CGFloat.infinity
                     for tick in 1...Int(ceil(duration / Flight.dt)) {
                         if tick >= predicted.count {
                             if landed { break }
-                            guard prediction.step(size) else { landed = true; break }
+                            let boosted = elapsed + Double(tick) * Flight.dt < powers.until
+                            if !prediction.step(size, feather: powers.active == .feather && boosted) {
+                                guard explosive && boosted else { landed = true; break }
+                                prediction.bounceFromBottom()
+                            }
                             predicted.append(prediction.point)
                         }
                         let u = min(1, CGFloat(tick) * Flight.dt / duration)
                         let x = startX + span * kind.progress(u)
-                        if region.left ? x < predicted[tick].x : x > predicted[tick].x { continue }
-                        crossing = (u, predicted[tick])
-                        break
+                        let point = predicted[tick]
+                        if explosive {
+                            // Find safe launch heights over the entire pass, including bounces.
+                            let dx = x - point.x
+                            if abs(dx) < clearance {
+                                let dy = sqrt(clearance * clearance - dx * dx)
+                                let origin = point.y - yOffset(u)
+                                above = max(above, origin + dy)
+                                below = min(below, origin - dy)
+                            }
+                        }
+                        if crossing == nil && (region.left ? x >= point.x : x <= point.x) {
+                            crossing = (u, point)
+                            if !explosive { break }
+                        }
                     }
                     guard let crossing else { continue }
-                    (aimTime, target) = crossing
+                    aimTime = crossing.0
+                    if explosive {
+                        let offsets = preferAbove ? [above, below] : [below, above]
+                        guard let origin = offsets.first(where: { height in
+                            let y = height + yOffset(edgeTime)
+                            let aimY = height + yOffset(aimTime)
+                            return y >= 12 && y <= size.height - 12 &&
+                                aimY >= 0 && aimY <= size.height &&
+                                LaunchRegion(entry: CGPoint(x: region.left ? 0 : size.width, y: y), height: size.height) == region
+                        }) else { continue }
+                        target = CGPoint(x: crossing.1.x, y: origin + yOffset(aimTime))
+                    } else {
+                        target = crossing.1
+                    }
                 }
                 let startY = target.y - yOffset(aimTime)
                 let entry = CGPoint(x: region.left ? 0 : size.width, y: startY + yOffset(edgeTime))
                 guard entry.y >= 12, entry.y <= size.height - 12,
                       LaunchRegion(entry: entry, height: size.height) == region,
                       canLaunch(from: entry, in: size, at: elapsed) else { continue }
-                if kind != .plane {
+                if kind != .plane && !explosive {
                     guard abs(target.y - flight.point.y) > Flight.ry,
                           (0...100).allSatisfy({ sample in
                               let t = CGFloat(sample) / 100
@@ -2013,102 +2660,49 @@ final class MainScene: SKScene {
     }
 
     private func drawDrone(in body: SKNode) {
-        let shell = UIColor(white: 0.59, alpha: 1)
-        let silver = UIColor(white: 0.71, alpha: 1)
-        let shade = UIColor(red: 0.37, green: 0.41, blue: 0.46, alpha: 1)
-        let graphite = UIColor(white: 0.14, alpha: 1)
-        let glass = UIColor(red: 0.10, green: 0.26, blue: 0.42, alpha: 1)
-
-        func part(_ parent: SKNode, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat,
-                  _ h: CGFloat, _ radius: CGFloat, _ fill: UIColor) {
-            let shape = SKShapeNode(rectOf: CGSize(width: w, height: h), cornerRadius: radius)
-            shape.fillColor = fill
-            shape.strokeColor = .clear
-            shape.position = CGPoint(x: x, y: y)
-            parent.addChild(shape)
-        }
-
-        // Compress the rotor plane in perspective while the blades spin inside it.
-        func motor(_ side: SKNode, x: CGFloat, y: CGFloat, rear: Bool) {
-            part(side, x, y - 2, 4, 4, 1, rear ? silver : shell)
-            part(side, x, y - 0.7, 3.8, 1.5, 0.5, graphite)
-            let disc = SKNode()
-            disc.position = CGPoint(x: x, y: y)
-            disc.yScale = 0.17
-            side.addChild(disc)
-            let span: CGFloat = rear ? 14 : 17
-            part(disc, 0, 0, span, span, span / 2, graphite.withAlphaComponent(0.19))
-            let blades = SKNode()
-            disc.addChild(blades)
-            part(blades, 0, 0, span, 2.6, 1, graphite)
-            for sign: CGFloat in [-1, 1] {
-                part(blades, sign * (span / 2 - 0.8), 0, 1.6, 2.6, 0.5, .systemOrange)
-            }
-            blades.zRotation = rear ? .pi / 3 : 0
-            blades.run(.repeatForever(.rotate(byAngle: rear ? -.pi : .pi, duration: 0.14)))
-        }
-
+        let slate = FloatoonArt.ui(0x515E78)
+        let shell = FloatoonArt.ui(0x8493A8)
         for sign: CGFloat in [-1, 1] {
             let side = SKNode()
             side.xScale = sign
             body.addChild(side)
-            patch(side, shade, [(4,3),(10,11),(13,10),(8,1)])
-            patch(side, silver, [(5,4),(10,11),(12,11),(8,4)])
-            motor(side, x: 11, y: 13, rear: true)
-            patch(side, shade, [(6,3),(18,0),(19,-3),(17,-11),(15,-11),(16,-4),(7,-2)])
-            patch(side, shell, [(6,4),(19,1),(19,-2),(16,-2),(7,1)])
-            patch(side, silver, [(17,-2),(19,-2),(17,-10),(16,-10)])
-            motor(side, x: 17.5, y: 3, rear: false)
+            patch(side, slate, [(3, 2), (10, 13), (13, 13), (8, 0)])
+            patch(side, shell, [(5, 3), (20, 3), (17, -8), (15, -8), (15, -1), (6, -3)])
+            for rear in [true, false] {
+                let blade = SKShapeNode(rectOf: CGSize(width: rear ? 14 : 18, height: 3), cornerRadius: 1.5)
+                blade.position = rear ? CGPoint(x: 11, y: 13) : CGPoint(x: 18, y: 4)
+                blade.fillColor = slate
+                blade.strokeColor = .clear
+                side.addChild(blade)
+                blade.run(.repeatForever(.sequence([.scaleX(to: 0.56, duration: 0.07),
+                                                   .scaleX(to: 1, duration: 0.07)])))
+            }
         }
-        patch(body, shade, [(-10,4),(0,9),(10,4),(7,-7),(0,-10),(-7,-7)])
-        patch(body, shell, [(-10,4),(-7,9),(7,9),(10,4),(7,-3),(-7,-3)])
-        patch(body, silver, [(-7,9),(7,9),(9,6),(-9,6)])
-        part(body, 0, 3.4, 18, 5.5, 2.6, graphite)
-        part(body, 0, 3.7, 6, 2.3, 1, .black)
-        for x: CGFloat in [-6, 6] {
-            part(body, x, 3.4, 4.2, 4.2, 2.1, .black)
-            part(body, x, 3.4, 2.6, 2.6, 1.3, glass)
-            part(body, x - 0.5, 4, 1, 1, 0.5, silver)
-        }
-        // Suspended gimbal and recessed lens.
-        part(body, 0, -5.8, 12, 11.6, 3, graphite)
-        part(body, 0, -5.8, 9.6, 9.6, 4.8, shade)
-        part(body, 0, -5.8, 8, 8, 4, .black)
-        part(body, 0, -5.8, 5.8, 5.8, 2.9, glass)
-        part(body, 0, -5.8, 3.6, 3.6, 1.8, .black)
-        part(body, -1.4, -4.4, 1.7, 1.7, 0.85, silver)
+        patch(body, slate, [(-11, 3), (11, 3), (7, -10), (-7, -10)])
+        patch(body, shell, [(-11, 3), (-7, 8), (7, 8), (11, 3), (7, -2), (-7, -2)])
+        let lens = SKShapeNode(circleOfRadius: 3.5)
+        lens.position.y = -4
+        lens.fillColor = FloatoonArt.ui(0xF0BF76)
+        lens.strokeColor = .clear
+        body.addChild(lens)
     }
 
     private func drawEagle(in body: SKNode) {
-        let chestnut = FloatoonArt.ui(0x935435)
-        let ochre = FloatoonArt.ui(0xB87546)
-        let bark = FloatoonArt.ui(0x79513E)
-        let ivory = FloatoonArt.ui(0xF5DFB5)
-        let amber = FloatoonArt.ui(0xCF8734)
-
+        let chestnut = FloatoonArt.ui(0x926143)
+        let cream = FloatoonArt.ui(0xFFF0CD)
         func wing(_ near: Bool) {
             let wing = SKNode()
             wing.name = near ? "nearWing" : "farWing"
             body.addChild(wing)
-            // Three broad feather tips keep the eagle distinct at gameplay size.
-            patch(wing, near ? ochre : bark, [
-                (7, 1), (6, 12), (1, 24), (-2, 18), (-6, 23), (-8, 16),
-                (-13, 20), (-13, 13), (-19, 13), (-12, 6), (-5, 0)
-            ])
+            patch(wing, near ? chestnut : FloatoonArt.ui(0x704839),
+                  [(7, 0), (0, 16), (-15, 23), (-11, 15), (-20, 17), (-12, 5), (-4, 0)])
         }
-
         wing(false)
-        patch(body, ivory, [(-10, 3), (-24, 6), (-24, -6), (-10, -3)])
-        patch(body, chestnut, [(-17, 0), (-7, 7), (8, 7), (16, 2), (9, -6), (-5, -7)])
+        patch(body, cream, [(-10, 2), (-24, 5), (-24, -6), (-10, -4)])
+        patch(body, chestnut, [(-18, -3), (-8, 4), (9, 6), (14, 0), (6, -7), (-7, -7)])
         wing(true)
-        patch(body, ivory, [(3, 2), (8, 10), (16, 10), (20, 5), (16, -2), (7, -4)])
-        patch(body, amber, [(17, 5), (22, 5), (25, 2), (23, -3), (21, 0), (17, 1)])
-
-        let eye = SKShapeNode(circleOfRadius: 1.5)
-        eye.position = CGPoint(x: 15, y: 5)
-        eye.fillColor = FloatoonArt.ui(0x302C38)
-        eye.strokeColor = .clear
-        body.addChild(eye)
+        patch(body, cream, [(2, 3), (9, 10), (17, 9), (20, 4), (13, -2), (6, -4), (8, 2)])
+        patch(body, FloatoonArt.ui(0xCD8D42), [(17, 7), (25, 3), (23, -2), (21, 1), (16, 2)])
     }
 
     private func poseEagle(_ node: SKNode, age: CGFloat, velocity: CGVector, bank: BankedTurn? = nil, diving: Bool = false) {
@@ -2153,26 +2747,22 @@ final class MainScene: SKScene {
         if special == .drone {
             drawDrone(in: node)
         } else if special == .bat {
+            let charcoal = FloatoonArt.ui(0x414757)
             for side: CGFloat in [-1, 1] {
-                let path = UIBezierPath()
-                path.move(to: .zero)
-                path.addQuadCurve(to: CGPoint(x: 22, y: 12), controlPoint: CGPoint(x: 10, y: 17))
-                path.addQuadCurve(to: CGPoint(x: 17, y: -6), controlPoint: CGPoint(x: 15, y: 5))
-                path.addQuadCurve(to: CGPoint(x: 8, y: -10), controlPoint: CGPoint(x: 10, y: 0))
-                path.close()
-                let wing = SKShapeNode(path: path.cgPath)
-                wing.fillColor = FloatoonArt.ui(0x727884)
-                wing.strokeColor = .clear
+                let wing = SKNode()
                 wing.xScale = side
-                wing.run(.repeatForever(.sequence([.scaleY(to: -0.55, duration: 0.16), .scaleY(to: 1, duration: 0.16)])))
                 node.addChild(wing)
+                patch(wing, FloatoonArt.ui(0x727884),
+                      [(3, 3), (13, 13), (24, 10), (19, 4), (18, -4),
+                       (13, -2), (9, -9), (4, -5)])
+                wing.run(.repeatForever(.sequence([.scaleY(to: -0.55, duration: 0.16),
+                                                   .scaleY(to: 1, duration: 0.16)])))
             }
-            oval(0, 0, 19, 21, FloatoonArt.ui(0x454A57))
-            for side: CGFloat in [-1, 1] {
-                oval(6 * side, 9, 6, 13, FloatoonArt.ui(0x454A57)).zRotation = -side * 0.3
-                oval(4 * side, 2, 4, 4, UIColor(white: 0.94, alpha: 1))
+            patch(node, charcoal, [(-8, 13), (-3, 7), (3, 7), (8, 13), (7, -3),
+                                   (0, -11), (-7, -3)])
+            for x: CGFloat in [-3, 3] {
+                oval(x, 2, 2.8, 2.8, FloatoonArt.ui(0xF4D283))
             }
-            oval(0, -4, 6, 4, .lightGray)
         } else if kind == .plane {
             let main = FloatoonArt.ui(special == .loop ? 0xB674AE : 0xCD8D42)
             let fold = FloatoonArt.ui(special == .loop ? 0xE3B7D9 : 0xF0BF76)
@@ -2214,8 +2804,29 @@ final class MainScene: SKScene {
         return root
     }
 
+    private var droneRespawn: CGPoint?
+
+    private func resetDrone() {
+        let start = CGPoint(x: size.width / 2, y: 44)
+        let center = CGPoint(x: size.width / 2, y: size.height * 0.61)
+        droneRespawn = center
+        for index in shots.indices {
+            let old = shots[index]
+            old.node.position = start
+            old.node.zRotation = 0
+            old.node.alpha = 0.45
+            shots[index] = Shot(kind: old.kind, node: old.node, color: old.color,
+                                target: center, entry: start, origin: start, span: old.span,
+                                duration: old.duration, guidance: Guidance(velocity: .zero))
+        }
+    }
+
     private func pop() {
         guard phase == .flying, let icon = lives.popLast() else { return }
+        removePickup()
+        powers.shield = false
+        powers.active = nil
+        powers.noticeUntil = 0
         // The initial impact is at or near the UIKit ceiling. Reinforce it
         // with a brief tail during the pop animation.
         let strength: CGFloat = lives.isEmpty ? 1 : 0.90
@@ -2232,20 +2843,25 @@ final class MainScene: SKScene {
         sound(.pop)
         cancelFrenzy(at: elapsedTime())
         score.combo = nil
+        progress.recordLife(until: elapsedTime())
+        if (progress.longestLife ?? 0) >= 90 { onAchievement?(.steadyHand) }
         progress.dodgedThisLife.removeAll()
         rotation.active?.clean = false
         if rotation.active?.type == .drone && !lives.isEmpty {
-            rotation.active?.safeUntil = elapsedTime() + 2.7
+            onDroneRespawn?(true)
+            resetDrone()
+            rotation.active?.safeUntil = elapsedTime() + 2.0
         } else {
             clearShots()
             if rotation.active != nil { nextLaunchTime = elapsedTime() + 2.2 }
         }
+        music.quiet(lives.isEmpty ? 0.65 : 0.16)
         phase = .popping
         if lives.isEmpty {
-            if practice == nil { try? FileManager.default.removeItem(at: Self.saveURL) }
+            if !testing { try? FileManager.default.removeItem(at: Self.saveURL) }
             onGameOver?()
             score.survive(to: elapsedTime(), stage: pacing.stage)
-            if practice == nil { finishRound() }
+            if !testing { finishRound() }
         }
         updateScoreDisplay()
         let reduced = UIAccessibility.isReduceMotionEnabled
@@ -2276,8 +2892,7 @@ final class MainScene: SKScene {
                                              .fadeOut(withDuration: 0.42)]), .removeFromParent()]))
             }
         }]))
-        let popPoint = flight.point.y < size.height * 0.30 ? nil : flight.point
-        colorIndex = (colorIndex + Int.random(in: 1..<palette.count)) % palette.count
+        let popPoint = droneRespawn ?? (flight.point.y < size.height * 0.30 ? nil : flight.point)
         saveRound()
         run(.sequence([.wait(forDuration: 0.7), .run { [weak self] in
             guard let self else { return }
@@ -2285,9 +2900,12 @@ final class MainScene: SKScene {
             if lives.isEmpty {
                 phase = .over
                 sound(.gameOver)
-                if practice != nil { onPracticeEnd?(GameplayNotice(.mode, "Game Over", "flag.fill")) }
+                if testing { onPracticeEnd?(GameplayNotice(.mode, "Game Over", "flag.fill")) }
                 if let results { onResults?(results) }
             } else {
+                if droneRespawn != nil { onDroneRespawn?(false) }
+                progress.lifeStart = elapsedTime()
+                droneRespawn = nil
                 showBalloon(at: popPoint)
                 balloon.alpha = 0
                 balloon.run(.fadeAlpha(to: 0.8, duration: 0.22))
@@ -2323,11 +2941,17 @@ final class MainScene: SKScene {
 
     private static let cloudPath: CGPath = {
         let path = UIBezierPath()
-        path.move(to: CGPoint(x: -34, y: -11))
-        path.addQuadCurve(to: CGPoint(x: -34, y: 9), controlPoint: CGPoint(x: -55, y: -2))
-        path.addQuadCurve(to: CGPoint(x: -14, y: 16), controlPoint: CGPoint(x: -29, y: 20))
-        path.addQuadCurve(to: CGPoint(x: 20, y: 4), controlPoint: CGPoint(x: 12, y: 38))
-        path.addQuadCurve(to: CGPoint(x: 35, y: -11), controlPoint: CGPoint(x: 50, y: 7))
+        path.move(to: CGPoint(x: -30, y: -13))
+        path.addCurve(to: CGPoint(x: -31, y: 13),
+                      controlPoint1: CGPoint(x: -49, y: -13), controlPoint2: CGPoint(x: -49, y: 13))
+        path.addCurve(to: CGPoint(x: -16, y: 17),
+                      controlPoint1: CGPoint(x: -28, y: 20), controlPoint2: CGPoint(x: -21, y: 21))
+        path.addCurve(to: CGPoint(x: 22, y: 10),
+                      controlPoint1: CGPoint(x: -6, y: 37), controlPoint2: CGPoint(x: 20, y: 32))
+        path.addCurve(to: CGPoint(x: 32, y: -13),
+                      controlPoint1: CGPoint(x: 46, y: 17), controlPoint2: CGPoint(x: 51, y: -13))
+        path.addCurve(to: CGPoint(x: -30, y: -13),
+                      controlPoint1: CGPoint(x: 17, y: -14), controlPoint2: CGPoint(x: -15, y: -14))
         path.close()
         return path.cgPath
     }()
@@ -2461,5 +3085,191 @@ final class MainScene: SKScene {
         if text.contains("right") { flight.velocity.dx = speed }
         if text.contains("up") { flight.velocity.dy = speed }
         if text.contains("down") { flight.velocity.dy = -speed }
+    }
+}
+
+
+enum BalloonStyle: String, CaseIterable {
+    case lime = "Lime", red = "Red", indigo = "Indigo"
+    case stars = "Stars", rainbow = "Rainbow", silver = "Silver", gold = "Gold", galaxy = "Galaxy", transparent = "Transparent"
+
+    static let pointsKey = "Floatoon.collectionPoints"
+    static let choiceKey = "Floatoon.balloonStyle"
+    var cost: Int {
+        switch self {
+        case .lime: 0
+        case .red: 250
+        case .indigo: 750
+        case .stars: 1500
+        case .rainbow: 3000
+        case .silver: 6000
+        case .gold: 12000
+        case .galaxy: 22000
+        case .transparent: 40000
+        }
+    }
+
+    static var selected: Self {
+        let defaults = UserDefaults.standard
+        guard let choice = Self(rawValue: defaults.string(forKey: choiceKey) ?? ""),
+              defaults.double(forKey: pointsKey) >= Double(choice.cost) else { return .lime }
+        return choice
+    }
+
+    func color(_ dark: Bool) -> UIColor {
+        switch self {
+        case .red: FloatoonArt.coral(dark)
+        case .transparent: FloatoonArt.ui(dark ? 0xC7E7FB : 0x52759C)
+        case .lime: FloatoonArt.ui(dark ? 0xACD962 : 0x86B83F)
+        case .indigo: FloatoonArt.indigo(dark)
+        case .stars: FloatoonArt.ui(dark ? 0x9981C3 : 0x765698)
+        case .rainbow: FloatoonArt.ui(0x7862A1)
+        case .silver: FloatoonArt.ui(0x8494AE)
+        case .gold: FloatoonArt.ui(0xCD8D35)
+        case .galaxy: FloatoonArt.ui(dark ? 0x504B92 : 0x363565)
+        }
+    }
+
+    private func pattern() {
+        func band(_ y: CGFloat, _ height: CGFloat, _ tilt: CGFloat, _ hex: UInt32) {
+            let strip = UIBezierPath()
+            strip.move(to: CGPoint(x: 0, y: y))
+            strip.addLine(to: CGPoint(x: 66, y: y + tilt))
+            strip.addLine(to: CGPoint(x: 66, y: y + tilt + height))
+            strip.addLine(to: CGPoint(x: 0, y: y + height))
+            strip.close()
+            FloatoonArt.ui(hex).setFill()
+            strip.fill()
+        }
+        func star(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat, tips: Int = 5) {
+            let path = UIBezierPath()
+            for i in 0..<(tips * 2) {
+                let angle = CGFloat(i) * .pi / CGFloat(tips) - .pi / 2
+                let r = i.isMultiple(of: 2) ? radius : radius * 0.43
+                let p = CGPoint(x: x + r * cos(angle), y: y + r * sin(angle))
+                if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+            }
+            path.close()
+            FloatoonArt.ui(0xFFE7A5).setFill()
+            path.fill()
+        }
+        switch self {
+        case .stars:
+            star(34, 21, 10); star(17, 45, 7); star(50, 39, 8); star(36, 60, 6)
+        case .rainbow:
+            let colors: [UInt32] = [0xDB6152, 0xE69247, 0xF4CB69, 0x8CB85B, 0x638FC1]
+            for (i, color) in colors.enumerated() { band(CGFloat(i * 15), 16, -14, color) }
+        case .silver, .gold:
+            band(15, 46, -17, self == .gold ? 0xEDB543 : 0xAFBED0)
+            band(32, 12, -17, self == .gold ? 0xFFE49A : 0xE4ECF1)
+            band(48, 4, -17, self == .gold ? 0xFFCF69 : 0xCED9E5)
+        case .galaxy:
+            band(51, 19, -41, 0x6355A0)
+            band(57, 7, -41, 0x9E80BD)
+            star(23, 23, 6, tips: 4); star(46, 50, 7, tips: 4); star(48, 17, 3, tips: 4)
+            FloatoonArt.ui(0xFFF9E9).setFill()
+            for (x,y) in [(13,35),(32,14),(53,32),(28,59),(23,50),(42,29),(37,67),(32,42)] {
+                UIBezierPath(ovalIn: CGRect(x: CGFloat(x), y: CGFloat(y), width: 2, height: 2)).fill()
+            }
+        default: break
+        }
+    }
+
+    private static let halos: [Self: UIImage] = {
+        var images: [Self: UIImage] = [:]
+        for style in [Self.silver, .gold] {
+            let tint = style.color(false)
+            images[style] = UIGraphicsImageRenderer(size: CGSize(width: 112, height: 126)).image { renderer in
+                let context = renderer.cgContext
+                context.translateBy(x: 56, y: 63)
+                context.scaleBy(x: 56, y: 63)
+                let colors = [0.0, 0.44, 0.29, 0.0].map { tint.withAlphaComponent(CGFloat($0)).cgColor }
+                guard let fade = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                            colors: colors as CFArray, locations: [0, 0.57, 0.78, 1]) else { return }
+                context.drawRadialGradient(fade, startCenter: .zero, startRadius: 0,
+                                           endCenter: .zero, endRadius: 1, options: [])
+            }
+        }
+        return images
+    }()
+
+    var halo: UIImage? { Self.halos[self] }
+
+    func image(_ dark: Bool, black: Bool = false) -> UIImage {
+        let color = black ? MainScene.Power.black.tint : color(dark)
+        return UIGraphicsImageRenderer(size: CGSize(width: 66, height: 88)).image { _ in
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: 33, y: 79))
+            path.addCurve(to: CGPoint(x: 1, y: 34), controlPoint1: CGPoint(x: 16, y: 76), controlPoint2: CGPoint(x: 1, y: 54))
+            path.addCurve(to: CGPoint(x: 65, y: 34), controlPoint1: CGPoint(x: 1, y: -10), controlPoint2: CGPoint(x: 65, y: -10))
+            path.addCurve(to: CGPoint(x: 33, y: 79), controlPoint1: CGPoint(x: 65, y: 54), controlPoint2: CGPoint(x: 50, y: 76))
+            path.close()
+            if black {
+                color.setFill()
+                path.fill()
+                UIColor.darkGray.setStroke()
+                path.lineWidth = 2
+                path.stroke()
+            } else if self == .transparent {
+                color.setStroke()
+                path.lineWidth = 2
+                path.lineJoinStyle = .round
+                path.stroke()
+            } else {
+                color.setFill()
+                path.fill()
+            }
+            UIGraphicsGetCurrentContext()?.saveGState()
+            path.addClip()
+            pattern()
+            UIGraphicsGetCurrentContext()?.restoreGState()
+            let highlight = UIBezierPath()
+            highlight.move(to: CGPoint(x: 21, y: 12))
+            highlight.addQuadCurve(to: CGPoint(x: 12, y: 51), controlPoint: CGPoint(x: 13, y: 28))
+            highlight.addQuadCurve(to: CGPoint(x: 21, y: 12), controlPoint: CGPoint(x: 3, y: 25))
+            highlight.close()
+            UIColor.white.withAlphaComponent(self == .transparent ? 0.85 : 0.23).setFill()
+            highlight.fill()
+            if black {
+                let context = UIGraphicsGetCurrentContext()
+                context?.saveGState()
+                context?.translateBy(x: 33, y: 35)
+                context?.scaleBy(x: 0.7, y: 0.7)
+                context?.translateBy(x: -33, y: -35)
+                UIColor.white.setFill()
+                UIColor.white.setStroke()
+                UIBezierPath(ovalIn: CGRect(x: 20, y: 28, width: 26, height: 26)).fill()
+                UIBezierPath(roundedRect: CGRect(x: 29, y: 24, width: 8, height: 6), cornerRadius: 1.4).fill()
+                let wick = UIBezierPath()
+                wick.move(to: CGPoint(x: 33, y: 25))
+                wick.addCurve(to: CGPoint(x: 44, y: 19), controlPoint1: CGPoint(x: 34, y: 15),
+                              controlPoint2: CGPoint(x: 42, y: 26))
+                wick.lineWidth = 2.4
+                wick.lineCapStyle = .round
+                wick.stroke()
+                UIBezierPath(ovalIn: CGRect(x: 43, y: 16, width: 4, height: 4)).fill()
+                context?.restoreGState()
+            }
+            if self == .indigo {
+                let base = UIFont.systemFont(ofSize: 12, weight: .heavy)
+                let font = UIFont(descriptor: base.fontDescriptor.withDesign(.rounded) ?? base.fontDescriptor, size: 12)
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: font, .foregroundColor: FloatoonArt.ink(!dark)
+                ]
+                for (line, word) in ["Try", "&", "Get Me"].enumerated() {
+                    let text = word as NSString
+                    let width = text.size(withAttributes: attributes).width
+                    text.draw(at: CGPoint(x: 33 - width / 2, y: 14 + CGFloat(line) * 14),
+                              withAttributes: attributes)
+                }
+            }
+            let knot = UIBezierPath()
+            knot.move(to: CGPoint(x: 33, y: 76))
+            knot.addLine(to: CGPoint(x: 27, y: 86))
+            knot.addLine(to: CGPoint(x: 39, y: 86))
+            knot.close()
+            color.setFill()
+            knot.fill()
+        }
     }
 }
