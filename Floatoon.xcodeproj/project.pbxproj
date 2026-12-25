@@ -172,8 +172,9 @@
 				CURRENT_PROJECT_VERSION = 1;
 				CODE_SIGN_ENTITLEMENTS = Floatoon.entitlements;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "";
+				INFOPLIST_FILE = WeatherInfo.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.arcade-games";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Floatoon uses your approximate location to match daylight, rain, snow and lightning to your local weather using Open-Meteo.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "We need access to the microphone to detect your voice commands and loudness.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "We use speech recognition to let you control the ball with your voice.";
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -211,8 +212,9 @@
 				CURRENT_PROJECT_VERSION = 1;
 				CODE_SIGN_ENTITLEMENTS = Floatoon.entitlements;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "";
+				INFOPLIST_FILE = WeatherInfo.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.arcade-games";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Floatoon uses your approximate location to match daylight, rain, snow and lightning to your local weather using Open-Meteo.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "We need access to the microphone to detect your voice commands and loudness.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "We use speech recognition to let you control the ball with your voice.";
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;

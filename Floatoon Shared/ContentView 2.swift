@@ -475,6 +475,7 @@ private struct PlayView<Controls: View>: View {
         }]), withKey: "hideReward")
     }
 
+    @EnvironmentObject private var localSky: LocalSky
     @StateObject private var timerModel = GameTimer()
     @State private var scene: MainScene = {
         let scene = MainScene(size: CGSize(width: 390, height: 844))
@@ -605,6 +606,7 @@ private struct PlayView<Controls: View>: View {
                 .padding([.top, .trailing], 12)
             }
         }
+        .onChange(of: localSky.conditions, initial: true) { _, value in scene.weather = value }
         .onChange(of: musicEnabled, initial: true) { _, enabled in scene.musicEnabled = enabled }
         .onChange(of: effectsEnabled, initial: true) { _, enabled in scene.effectsEnabled = enabled }
         .onChange(of: timerModel.playing) { _, playing in
@@ -1205,6 +1207,8 @@ private struct AudioSwitch: ToggleStyle {
 }
 
 private struct AudioSettings: View {
+    @AppStorage(GameAppearance.key) private var appearance = GameAppearance.system
+    @EnvironmentObject private var sky: LocalSky
     let close: () -> Void
     @AppStorage(AudioPreference.music) private var music = true
     @AppStorage(AudioPreference.effects) private var effects = true
@@ -1216,6 +1220,33 @@ private struct AudioSettings: View {
                 Toggle(isOn: $music) { Label("Background Music", systemImage: "music.note") }
                 Divider()
                 Toggle(isOn: $effects) { Label("Sound Effects", systemImage: "speaker.wave.2.fill") }
+                Divider()
+                Toggle(isOn: Binding(get: { sky.enabled }, set: sky.setEnabled)) {
+                    Label("Local Weather", systemImage: "cloud.sun.fill")
+                }
+                if !sky.enabled {
+                    Divider()
+                    HStack {
+                        Label("Appearance", systemImage: "circle.lefthalf.filled")
+                        Spacer()
+                        Picker("Appearance", selection: $appearance) {
+                            ForEach(GameAppearance.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .tint(.primary)
+                    }
+                }
+                if !sky.status.isEmpty {
+                    Text(sky.status).font(.footnote)
+                    if !sky.enabled, let url = URL(string: UIApplication.openSettingsURLString) {
+                        Link("Open Settings", destination: url)
+                    }
+                }
+                Link("Weather data by Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
+                    .font(.caption)
             }
             .font(.headline)
             .toggleStyle(AudioSwitch())

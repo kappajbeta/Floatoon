@@ -9,27 +9,106 @@ struct FloatoonApp: App {
 
 private struct LaunchView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("Floatoon.weatherIntro") private var completed = false
+    @AppStorage("Floatoon.musicEnabled") private var music = true
+    @AppStorage(GameAppearance.key) private var appearance = GameAppearance.system
+    @StateObject private var sky = LocalSky()
     @State private var launching = true
     @State private var fading = false
+    @State private var pageTwo = false
+    @State private var arrow = false
+    @State private var waiting = false
+
+    private func advance() {
+        guard !pageTwo else {
+            waiting = true
+            sky.setEnabled(true)
+            if !sky.asking { completed = true }
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.4)) { pageTwo = true }
+    }
+
+    private func titleMusic() {
+        if launching { MainScene.titleMusic(music && phase == .active) }
+    }
 
     var body: some View {
+        let theme = sky.enabled ? (sky.scheme ?? scheme) : appearance.resolve(scheme)
         ZStack {
-            Color(uiColor: FloatoonArt.sky(scheme == .dark)).ignoresSafeArea()
+            Color(uiColor: FloatoonArt.sky(theme == .dark)).ignoresSafeArea()
             if launching {
-                FloatoonSplash()
-                    .compositingGroup()
-                    .opacity(fading ? 0 : 1)
-                    .animation(.easeInOut(duration: 1.0), value: fading)
-                    .task {
-                        do {
-                            try await Task.sleep(for: .seconds(3.83))
-                            fading = true
-                            try await Task.sleep(for: .seconds(1.05))
-                            launching = false
-                        } catch { return }
+                ZStack(alignment: .bottom) {
+                    if pageTwo {
+                        VStack(spacing: 20) {
+                            Image(systemName: "cloud.sun.bolt.fill").font(.system(size: 64))
+                            Text("Play in your weather").font(.title.bold())
+                            Text("Let sunrise and sunset change the sky. Float through local rain or snow, and dodge flashing storm clouds before they pop your balloon.")
+                            Text("With your permission, this is extra dimension can be added to the gameplay to make it more fun. You can turn Local Weather off anytime in Settings.")
+                                .font(.subheadline)
+                        }
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 400)
+                        .padding(.horizontal, 28)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.bottom, 85)
+                    } else {
+                        FloatoonSplash()
                     }
+                    if arrow && !completed {
+                        VStack(spacing: 12) {
+                            Button(action: advance) {
+                                Image(systemName: "arrow.right").font(.title2.bold())
+                                    .frame(width: 58, height: 58)
+                                    .background(Color(uiColor: FloatoonArt.cloud(theme == .dark)), in: Circle())
+                            }
+                            .accessibilityLabel(pageTwo ? "Next, request location access" : "Next")
+                            if pageTwo {
+                                Button("Not now") { sky.setEnabled(false); completed = true }
+                                    .frame(minHeight: 44)
+                            }
+                        }.disabled(waiting).padding(.bottom, 22)
+                    }
+                }
+                .fontDesign(.rounded)
+                .foregroundStyle(Color(uiColor: FloatoonArt.ink(theme == .dark)))
+                .compositingGroup()
+                .opacity(fading ? 0 : 1)
+                .animation(.easeInOut(duration: 1), value: fading)
+                .task {
+                    let returning = completed
+                    do {
+                        try await Task.sleep(for: .seconds(returning ? 3.83 : 2.9))
+                        if returning { fading = true }
+                        else { withAnimation { arrow = true } }
+                    } catch {}
+                }
+                .onChange(of: completed) { _, done in if done { fading = true } }
+                .onChange(of: sky.asking) { _, asking in
+                    if waiting && !asking { completed = true }
+                }
+                .task(id: fading) {
+                    guard fading else { return }
+                    do {
+                        try await Task.sleep(for: .seconds(1.05))
+                        launching = false
+                    } catch {}
+                }
             } else {
                 ContentView()
+            }
+        }
+        .environmentObject(sky)
+        .environment(\.colorScheme, theme)
+        .onChange(of: phase, initial: true) { _, value in
+            sky.sceneChanged(value)
+            titleMusic()
+        }
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                sky.applyForecast() // Daylight and hourly storm changes use the cached response.
             }
         }
     }
@@ -39,6 +118,8 @@ private struct FloatoonSplash: View {
     @Environment(\.colorScheme) private var scheme
     private var ink: Color { Color(uiColor: FloatoonArt.ink(scheme == .dark)) }
     @State private var lettersVisible = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var bob = false
     @State private var landed = false
     @State private var balloonsVisible = false
 
@@ -63,6 +144,9 @@ private struct FloatoonSplash: View {
         .ignoresSafeArea()
         .background(Color(uiColor: FloatoonArt.sky(scheme == .dark)).ignoresSafeArea())
         .onAppear {
+            if !reduceMotion {
+                withAnimation(.easeInOut(duration: 1.65).repeatForever(autoreverses: true).delay(2.6)) { bob = true }
+            }
             withAnimation(.easeIn(duration: 0.53)) { lettersVisible = true }
             withAnimation(.easeIn(duration: 0.18).delay(0.62)) { balloonsVisible = true }
             withAnimation(.spring(duration: 2.36, bounce: 0.18).delay(0.62)) { landed = true }
@@ -101,6 +185,7 @@ private struct FloatoonSplash: View {
         }
         .frame(width: em * 0.56, height: em * 0.90)
         .opacity(balloonsVisible ? 1 : 0)
+        .offset(y: bob ? em * (isRight ? -0.055 : 0.055) : 0)
         .rotationEffect(.degrees(landed ? 0 : tilt))
         .offset(y: em * 0.235 + (landed ? em * (isRight ? -0.16 : 0.075) : offset))
     }

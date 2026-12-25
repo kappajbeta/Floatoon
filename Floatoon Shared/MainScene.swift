@@ -92,7 +92,14 @@ final class MainScene: SKScene {
         }
     }
 
-    private lazy var music = Driftwood()
+    private static let soundtrack = Driftwood()
+    private var music: Driftwood { Self.soundtrack }
+    static func titleMusic(_ enabled: Bool) {
+        if enabled {
+            try? AVAudioSession.sharedInstance().setCategory(.ambient)
+            soundtrack.update(0, stage: .normal, special: false)
+        } else { soundtrack.quiet(0.2) }
+    }
 
     private enum Cue: String, CaseIterable {
         case warning = "Warning-A", pop = "Pop", frenzy = "Frenzy"
@@ -210,6 +217,7 @@ final class MainScene: SKScene {
     func setDarkAppearance(_ dark: Bool) {
         guard darkAppearance != dark else { return }
         darkAppearance = dark
+        rebuildFall()
         if let item = powers.pickup { token?.texture = pickupTexture(item) }
         balloonTextures.removeAll()
         cloudShapes.forEach { $0.fillColor = FloatoonArt.cloud(dark).cgColor }
@@ -221,7 +229,7 @@ final class MainScene: SKScene {
         announcementTextures.removeAll()
         guard balloon.parent != nil else { return }
         if phase == .ready {
-            showAnnouncement(GameplayNotice(.prompt, "Tap the balloon to start", "hand.tap.fill"), on: message)
+            showStartPrompt()
         } else {
             updateAnnouncements(at: elapsedTime())
         }
@@ -1894,6 +1902,12 @@ final class MainScene: SKScene {
     }
 
     // Animate on the scene clock so pausing freezes both notices and gameplay.
+    private func showStartPrompt() {
+        message.position.x = size.width / 2
+        showAnnouncement(GameplayNotice(.prompt, "Tap the balloon to start", "hand.tap.fill"),
+                         on: message, y: size.height * 0.38)
+    }
+
     private func showAnnouncement(_ notice: GameplayNotice?, on node: SKSpriteNode,
                                   y: CGFloat = 0, refresh: Bool = false) {
         let reduced = UIAccessibility.isReduceMotionEnabled
@@ -2072,7 +2086,6 @@ final class MainScene: SKScene {
         onReset?()
         lifeRow.removeAllChildren()
         lives.removeAll()
-        music.quiet(0.2)
         phase = .ready
         style = .selected
         clearShots()
@@ -2082,8 +2095,7 @@ final class MainScene: SKScene {
         score = RoundScore(collectionBase: UserDefaults.standard.double(forKey: BalloonStyle.pointsKey))
         updateAnnouncements(at: 0)
         updateScoreDisplay()
-        showAnnouncement(GameplayNotice(.prompt, "Tap the balloon to start", "hand.tap.fill"), on: message)
-        message.position = CGPoint(x: size.width / 2, y: size.height * 0.38)
+        showStartPrompt()
         showBalloon()
     }
 
@@ -2291,8 +2303,11 @@ final class MainScene: SKScene {
         applyPlayfieldSize()
         guard size == playfield else { return }
         if let lastTime {
-            advanceClouds(by: min(1.0 / 20, max(0, currentTime - lastTime)))
+            let skyDelta = min(1.0 / 20, max(0, currentTime - lastTime))
+            advanceClouds(by: skyDelta)
+            advanceWeather(skyDelta)
         }
+        if phase == .ready && musicEnabled { music.update(0, stage: .normal, special: false) }
         guard phase == .flying || phase == .popping else { return }
         if !lives.isEmpty {
             advanceRound(to: elapsedTime())
@@ -2339,6 +2354,13 @@ final class MainScene: SKScene {
                 flight.bounceFromBottom()
                 balloon.position = flight.point
                 deformBalloon(contact: CGPoint(x: 0, y: -1), impactSpeed: abs(incoming.dy))
+            }
+            if lightningContact() {
+                endStrike()
+                if powers.active != .black {
+                    if powers.shield { powers.shield = false; refreshBalloon() }
+                    else { pop(); return }
+                }
             }
             collectPower(at: elapsedTime())
             if powers.active == .freeze {
@@ -2988,6 +3010,118 @@ final class MainScene: SKScene {
             shape.opacity = Float(state.alpha)
         }
         CATransaction.commit()
+    }
+
+    var weather = SkyConditions() {
+        didSet {
+            if weather.fall != oldValue.fall { rebuildFall() }
+            if !weather.storms { endStrike() }
+        }
+    }
+    private let precipitation = CAShapeLayer()
+    private var drops: [CGPoint] = []
+    private let bolt = CAShapeLayer()
+    private var charged: Int?
+    private var stormClock = 4.0
+    private var striking = false
+
+    private func rebuildFall() {
+        precipitation.removeFromSuperlayer()
+        drops.removeAll()
+        guard weather.fall != .none else { return }
+        let snow = weather.fall == .snow
+        precipitation.fillColor = nil
+        precipitation.strokeColor = (snow ? UIColor.white : FloatoonArt.ui(darkAppearance ? 0xB6D9F2 : 0x427AA1)).cgColor
+        precipitation.opacity = snow ? 0.78 : 0.48
+        precipitation.lineCap = .round
+        precipitation.lineWidth = snow ? 3.5 : 1.5
+        cloudLayer.addSublayer(precipitation)
+        drops = (0..<min(180, max(50, Int(size.width / 5)))).map { _ in
+            CGPoint(x: .random(in: 0...size.width), y: .random(in: 0...size.height))
+        }
+    }
+
+    private func endStrike() {
+        if let i = charged {
+            cloudShapes[i].fillColor = FloatoonArt.cloud(darkAppearance).cgColor
+            cloudShapes[i].strokeColor = nil
+        }
+        bolt.removeFromSuperlayer()
+        charged = nil
+        striking = false
+        stormClock = .random(in: 5...11)
+    }
+
+    private func lightningContact() -> Bool {
+        guard striking, let i = charged else { return false }
+        let cloud = clouds[i].state
+        let dx = flight.point.x - cloud.position.x
+        let dy = flight.point.y - cloud.position.y
+        guard abs(dx) < 46 * abs(cloud.xScale) + Flight.rx,
+              abs(dy) < 34 * cloud.yScale + Flight.ry else { return false }
+        // Test the balloon perimeter against the actual mirrored cloud silhouette.
+        for k in 0...24 {
+            let a = CGFloat(k) * .pi / 12
+            let x = dx + (k == 24 ? 0 : Flight.rx * cos(a))
+            let y = dy + (k == 24 ? 0 : Flight.ry * sin(a))
+            if Self.cloudPath.contains(CGPoint(x: x / cloud.xScale, y: y / cloud.yScale)) { return true }
+        }
+        return false
+    }
+
+    private func advanceWeather(_ dt: Double) {
+        guard weather.storms || !drops.isEmpty || charged != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if !drops.isEmpty {
+            let snow = weather.fall == .snow
+            let path = CGMutablePath()
+            for i in drops.indices {
+                let factor = 0.7 + Double(i % 7) / 10
+                drops[i].y += dt * factor * (snow ? 54 : 335)
+                drops[i].x += dt * (snow ? 15 * sin(drops[i].y / 40 + Double(i)) : -62 * factor)
+                if drops[i].y > size.height + 12 { drops[i] = CGPoint(x: .random(in: 0...size.width), y: -12) }
+                if drops[i].x < 0 { drops[i].x = size.width }
+                if drops[i].x > size.width { drops[i].x = 0 }
+                path.move(to: drops[i])
+                path.addLine(to: CGPoint(x: drops[i].x + (snow ? 0 : 2), y: drops[i].y - (snow ? 0.2 : 11)))
+            }
+            precipitation.path = path
+        }
+        guard weather.storms, phase == .flying else {
+            if charged != nil { endStrike() }
+            return
+        }
+        stormClock -= dt
+        if charged == nil && stormClock <= 0 {
+            let candidates = clouds.indices.filter { (80...max(80, size.width - 35)).contains(clouds[$0].state.position.x) }
+            guard let i = candidates.randomElement() else { stormClock = 1; return }
+            charged = i
+            stormClock = 3
+            let path = CGMutablePath()
+            path.addLines(between: [CGPoint(x: 1,y: 11), CGPoint(x: -10,y: -4), CGPoint(x: -2,y: -4),
+                                    CGPoint(x: -7,y: -25), CGPoint(x: 12,y: -1), CGPoint(x: 4,y: -1), CGPoint(x: 10,y: 11)])
+            path.closeSubpath()
+            bolt.path = path
+            bolt.fillColor = FloatoonArt.ui(0xFFE06A).cgColor
+            bolt.strokeColor = FloatoonArt.ui(0x614B38).cgColor
+            cloudShapes[i].addSublayer(bolt)
+        }
+        guard let i = charged else { return }
+        if stormClock <= 0 { endStrike(); return }
+        striking = stormClock <= 1.8
+        let shape = cloudShapes[i]
+        shape.opacity = 1
+        shape.strokeColor = FloatoonArt.ui(0xFFCC53).cgColor
+        shape.lineWidth = striking ? 2.5 : 1
+        shape.fillColor = FloatoonArt.ui(striking ? 0x625678 : 0x718097).cgColor
+        bolt.opacity = striking ? 1 : 0.45
+        if striking && !UIAccessibility.isReduceMotionEnabled {
+            let flash = CGFloat(pow(max(0, cos(stormClock * 9)), 4))
+            shape.fillColor = UIColor(red: 0.38 + 0.53 * flash, green: 0.34 + 0.49 * flash,
+                                      blue: 0.47 + 0.17 * flash, alpha: 1).cgColor
+        }
     }
 
     private func advanceClouds(by delta: TimeInterval) {
