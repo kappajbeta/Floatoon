@@ -12,7 +12,6 @@ private struct LaunchView: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("Floatoon.weatherIntro") private var completed = false
     @AppStorage("Floatoon.musicEnabled") private var music = true
-    @AppStorage(GameAppearance.key) private var appearance = GameAppearance.system
     @StateObject private var sky = LocalSky()
     @State private var launching = true
     @State private var fading = false
@@ -23,7 +22,7 @@ private struct LaunchView: View {
     private func advance() {
         guard !pageTwo else {
             waiting = true
-            sky.setEnabled(true)
+            sky.enableFromIntro()
             if !sky.asking { completed = true }
             return
         }
@@ -35,17 +34,17 @@ private struct LaunchView: View {
     }
 
     var body: some View {
-        let theme = sky.enabled ? (sky.scheme ?? scheme) : appearance.resolve(scheme)
+        let theme = sky.appearance.resolve(scheme, local: sky.scheme)
         ZStack {
-            Color(uiColor: FloatoonArt.sky(theme == .dark)).ignoresSafeArea()
+            Color(uiColor: sky.conditions.fall == .snow && theme == .light ? FloatoonArt.snowSky : FloatoonArt.sky(theme == .dark)).ignoresSafeArea()
             if launching {
                 ZStack(alignment: .bottom) {
-                    if pageTwo {
+                    if GameFeatures.localConditions && pageTwo {
                         VStack(spacing: 20) {
                             Image(systemName: "cloud.sun.bolt.fill").font(.system(size: 64))
                             Text("Play in your weather").font(.title.bold())
                             Text("Let sunrise and sunset change the sky. Float through local rain or snow, and dodge flashing storm clouds before they pop your balloon.")
-                            Text("With your permission, this is extra dimension can be added to the gameplay to make it more fun. You can turn Local Weather off anytime in Settings.")
+                            Text("With your permission, this is extra dimension can be added to the gameplay to make it more fun. You can change Appearance and turn off Local Conditions separately in Settings.")
                                 .font(.subheadline)
                         }
                         .multilineTextAlignment(.center)
@@ -56,19 +55,14 @@ private struct LaunchView: View {
                     } else {
                         FloatoonSplash()
                     }
-                    if arrow && !completed {
-                        VStack(spacing: 12) {
-                            Button(action: advance) {
-                                Image(systemName: "arrow.right").font(.title2.bold())
-                                    .frame(width: 58, height: 58)
-                                    .background(Color(uiColor: FloatoonArt.cloud(theme == .dark)), in: Circle())
-                            }
-                            .accessibilityLabel(pageTwo ? "Next, request location access" : "Next")
-                            if pageTwo {
-                                Button("Not now") { sky.setEnabled(false); completed = true }
-                                    .frame(minHeight: 44)
-                            }
-                        }.disabled(waiting).padding(.bottom, 22)
+                    if GameFeatures.localConditions && arrow && !completed {
+                        Button(action: advance) {
+                            Image(systemName: "arrow.right").font(.title2.bold())
+                                .frame(width: 58, height: 58)
+                                .background(Color(uiColor: FloatoonArt.cloud(theme == .dark)), in: Circle())
+                        }
+                        .accessibilityLabel(pageTwo ? "Next, request location access" : "Next")
+                        .disabled(waiting).padding(.bottom, 22)
                     }
                 }
                 .fontDesign(.rounded)
@@ -77,7 +71,7 @@ private struct LaunchView: View {
                 .opacity(fading ? 0 : 1)
                 .animation(.easeInOut(duration: 1), value: fading)
                 .task {
-                    let returning = completed
+                    let returning = !GameFeatures.localConditions || completed
                     do {
                         try await Task.sleep(for: .seconds(returning ? 3.83 : 2.9))
                         if returning { fading = true }
@@ -106,6 +100,7 @@ private struct LaunchView: View {
             titleMusic()
         }
         .task {
+            guard GameFeatures.localConditions else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
                 sky.applyForecast() // Daylight and hourly storm changes use the cached response.
@@ -142,7 +137,7 @@ private struct FloatoonSplash: View {
             .accessibilityLabel("Floatoon")
         }
         .ignoresSafeArea()
-        .background(Color(uiColor: FloatoonArt.sky(scheme == .dark)).ignoresSafeArea())
+
         .onAppear {
             if !reduceMotion {
                 withAnimation(.easeInOut(duration: 1.65).repeatForever(autoreverses: true).delay(2.6)) { bob = true }

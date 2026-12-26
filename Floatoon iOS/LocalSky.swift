@@ -5,13 +5,20 @@ import Combine
 struct SkyConditions: Equatable {
     enum Fall { case none, rain, snow }
     var fall: Fall = .none
-    var storms = false
+    private let thunder: Bool
+    var storms: Bool { fall == .rain && thunder }
+
+    init(fall: Fall = .none, storms: Bool = false, lightningPercent: Double? = nil) {
+        self.fall = fall
+        // Open-Meteo's lightning potential (J/kg) is not a probability.
+        thunder = lightningPercent.map { $0 > 50 && $0 <= 100 } ?? storms
+    }
 }
 
 struct LocalForecast: Decodable {
-    struct Current: Decodable { let weather_code, is_day: Int }
+    struct Current: Decodable { let weather_code, is_day: Int; let time: Double?; let lightning_probability: Double? }
     struct Daily: Decodable { let sunrise, sunset: [Double?] }
-    struct Hourly: Decodable { let time: [Double]; let weather_code: [Int] }
+    struct Hourly: Decodable { let time: [Double]; let weather_code: [Int]; let lightning_probability: [Double?]? }
     let current: Current
     let daily: Daily
     let hourly: Hourly
@@ -23,21 +30,36 @@ struct LocalForecast: Decodable {
     }
 
     func conditions(_ now: Double) -> SkyConditions {
-        let code = current.weather_code
-        let storm = code >= 95 || zip(hourly.time, hourly.weather_code).contains {
-            $0 > now - 3600 && $0 <= now + 3600 && $1 >= 95
+        // Keep current observations until the first new hourly forecast.
+        let hour = hourly.time.lastIndex { $0 <= now && $0 > (current.time ?? now) }
+        let code = hour.flatMap { hourly.weather_code.indices.contains($0) ? hourly.weather_code[$0] : nil }
+            ?? current.weather_code
+        let storm = [95, 96, 97, 99].contains(code)
+        let percent: Double?
+        if let hour {
+            percent = hourly.lightning_probability.flatMap { $0.indices.contains(hour) ? $0[hour] : nil }
+        } else {
+            percent = current.lightning_probability
         }
         let snow = (71...77).contains(code) || code == 85 || code == 86
-        let rain = (51...67).contains(code) || (80...82).contains(code) || code >= 95
-        return SkyConditions(fall: snow ? .snow : rain ? .rain : .none, storms: storm)
+        let rain = (51...67).contains(code) || (80...82).contains(code) || storm
+        return SkyConditions(fall: snow ? .snow : rain ? .rain : .none, storms: storm, lightningPercent: percent)
     }
 }
 
+enum GameFeatures {
+    static let localConditions = false
+}
+
 enum GameAppearance: String, CaseIterable {
-    case system = "System", light = "Always Light", dark = "Always Dark"
+    case system = "System", light = "Always Light", dark = "Always Dark", local = "Local Conditions"
     static let key = "Floatoon.appearance"
-    func resolve(_ system: ColorScheme) -> ColorScheme {
+    static var available: [Self] {
+        GameFeatures.localConditions ? allCases : [.system, .light, .dark]
+    }
+    func resolve(_ system: ColorScheme, local: ColorScheme?) -> ColorScheme {
         switch self {
+        case .local: return local ?? system
         case .system: return system
         case .light: return .light
         case .dark: return .dark
@@ -49,9 +71,11 @@ enum GameAppearance: String, CaseIterable {
     @Published private(set) var conditions = SkyConditions()
     @Published private(set) var scheme: ColorScheme?
     @Published private(set) var status = ""
-    @Published private(set) var enabled = UserDefaults.standard.bool(forKey: "Floatoon.weather")
+    @Published private(set) var enabled = GameFeatures.localConditions && UserDefaults.standard.bool(forKey: "Floatoon.weather")
     @Published private(set) var asking = false
-    private let manager = CLLocationManager()
+    @Published private(set) var appearance: GameAppearance = .system
+    private var needsLocation: Bool { GameFeatures.localConditions && (enabled || appearance == .local) }
+    private lazy var manager = CLLocationManager()
     private var forecast: LocalForecast?
     private var requested = false
     private var locating = false
@@ -63,36 +87,78 @@ enum GameAppearance: String, CaseIterable {
 
     override init() {
         super.init()
+        // Before the split, weather also controlled the theme.
+        if GameFeatures.localConditions && !UserDefaults.standard.bool(forKey: "Floatoon.splitAppearance") {
+            if enabled { UserDefaults.standard.set(GameAppearance.local.rawValue, forKey: GameAppearance.key) }
+            UserDefaults.standard.set(true, forKey: "Floatoon.splitAppearance")
+        }
+        appearance = GameAppearance(rawValue: UserDefaults.standard.string(forKey: GameAppearance.key) ?? "") ?? .system
+        guard GameFeatures.localConditions else {
+            // Preserve the saved local preference for a future rollout.
+            if appearance == .local { appearance = .system }
+            return
+        }
         manager.desiredAccuracy = kCLLocationAccuracyReduced
         manager.delegate = self
     }
 
+    func setAppearance(_ value: GameAppearance) {
+        guard GameAppearance.available.contains(value) else { return }
+        appearance = value
+        UserDefaults.standard.set(value.rawValue, forKey: GameAppearance.key)
+        if GameFeatures.localConditions { updatePreferences() }
+    }
+
+    func enableFromIntro() {
+        guard GameFeatures.localConditions else { return }
+        appearance = .local
+        setEnabled(true)
+    }
+
     func setEnabled(_ value: Bool) {
+        guard GameFeatures.localConditions else { return }
         enabled = value
-        UserDefaults.standard.set(value, forKey: "Floatoon.weather")
-        if !value {
+        updatePreferences()
+    }
+
+    private func updatePreferences() {
+        UserDefaults.standard.set(enabled, forKey: "Floatoon.weather")
+        UserDefaults.standard.set(appearance.rawValue, forKey: GameAppearance.key)
+        if !enabled { conditions = SkyConditions() }
+        if appearance != .local { scheme = nil }
+        guard needsLocation else {
             stop()
-            conditions = SkyConditions()
-            scheme = nil
             status = ""
-        } else if manager.authorizationStatus == .notDetermined {
-            asking = true
-            manager.requestWhenInUseAuthorization()
+            return
+        }
+        if manager.authorizationStatus == .notDetermined {
+            if !asking {
+                asking = true
+                manager.requestWhenInUseAuthorization()
+            }
         } else if permitted {
             beginIfNeeded()
         } else {
-            setEnabled(false)
-            status = "Allow location in iPhone or iPad Settings to use local weather."
+            locationUnavailable()
         }
+    }
+
+    private func locationUnavailable() {
+        if appearance == .local { appearance = .system }
+        setEnabled(false)
+        status = "Allow location in iPhone or iPad Settings to use Local Conditions."
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         if manager.authorizationStatus == .notDetermined {
-            if enabled && !asking { setEnabled(false) }
+            if needsLocation && !asking { locationUnavailable() }
             return
         }
+        if needsLocation {
+            if permitted { beginIfNeeded() }
+            else { locationUnavailable() }
+        }
         asking = false
-        if enabled { setEnabled(true) }
     }
 
     private func stop() {
@@ -104,6 +170,7 @@ enum GameAppearance: String, CaseIterable {
 
     // Inactive interruptions (including permission sheets) are still the same session.
     func sceneChanged(_ phase: ScenePhase) {
+        guard GameFeatures.localConditions else { return }
         switch phase {
         case .background:
             active = false
@@ -111,27 +178,27 @@ enum GameAppearance: String, CaseIterable {
             requested = false
         case .active:
             active = true
-            if enabled && !permitted && !asking { setEnabled(false) }
+            if needsLocation && !permitted && !asking { locationUnavailable() }
             beginIfNeeded()
         default: break
         }
     }
 
     func applyForecast() {
-        guard active, enabled, permitted, let forecast else { return }
+        guard active, needsLocation, permitted, let forecast else { return }
         let now = Date().timeIntervalSince1970
-        let theme: ColorScheme = forecast.daylight(now) ? .light : .dark
-        let weather = forecast.conditions(now)
+        let theme: ColorScheme? = appearance == .local ? (forecast.daylight(now) ? .light : .dark) : nil
+        let weather = enabled ? forecast.conditions(now) : SkyConditions()
         if scheme != theme { scheme = theme }
         if conditions != weather { conditions = weather }
     }
 
     private func beginIfNeeded() {
-        guard active, enabled, permitted else { return }
+        guard active, needsLocation, permitted else { return }
         applyForecast()
         guard !requested, !locating else { return }
         locating = true
-        status = "Checking local weather…"
+        status = "Checking local conditions…"
         manager.requestLocation()
     }
 
@@ -142,7 +209,7 @@ enum GameAppearance: String, CaseIterable {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard active, enabled, permitted, locating, !requested else { return }
+        guard active, needsLocation, permitted, locating, !requested else { return }
         locating = false
         guard let fix = locations.last, fix.horizontalAccuracy >= 0,
               abs(fix.timestamp.timeIntervalSinceNow) < 600 else {

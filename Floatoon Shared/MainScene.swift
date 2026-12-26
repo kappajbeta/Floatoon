@@ -108,11 +108,44 @@ final class MainScene: SKScene {
     }
     private var players: [Cue: AVAudioPlayer] = [:]
 
+    private var rainPlayer: AVAudioPlayer?
+    private var rainFade: DispatchWorkItem?
+
+    private func syncRain() {
+        let audible = weather.fall == .rain && effectsEnabled && gameplayActive && phase != .over && view != nil
+        if !audible {
+            guard let player = rainPlayer, player.isPlaying, rainFade == nil else { return }
+            let duration = gameplayActive && effectsEnabled ? 0.65 : 0.12
+            player.setVolume(0, fadeDuration: duration)
+            let fade = DispatchWorkItem { [weak self, weak player] in
+                player?.pause()
+                self?.rainFade = nil
+            }
+            rainFade = fade
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: fade)
+            return
+        }
+        if rainPlayer == nil, let url = Bundle.main.url(forResource: "Mist", withExtension: "wav") {
+            rainPlayer = try? AVAudioPlayer(contentsOf: url)
+            rainPlayer?.numberOfLoops = -1
+        }
+        guard let player = rainPlayer, !player.isPlaying || rainFade != nil else { return }
+        rainFade?.cancel()
+        rainFade = nil
+        player.pan = phase == .ready ? 0 : balloonPan * 0.25
+        if !player.isPlaying {
+            player.volume = 0
+            player.play()
+        }
+        player.setVolume(0.28, fadeDuration: 0.8)
+    }
+
     var musicEnabled = true {
         didSet { if !musicEnabled { music.quiet(0.22) } }
     }
     var effectsEnabled = true {
         didSet {
+            syncRain()
             if !effectsEnabled {
                 players.values.forEach { $0.stop() }
                 trackingUntil.removeAll()
@@ -140,6 +173,10 @@ final class MainScene: SKScene {
     }
 
     private func trackSounds() {
+        if let rainPlayer, weather.fall == .rain, effectsEnabled {
+            let target = balloonPan * 0.25
+            if abs(rainPlayer.pan - target) > 0.01 { rainPlayer.pan = target }
+        }
         guard !trackingUntil.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let pan = balloonPan
@@ -181,6 +218,7 @@ final class MainScene: SKScene {
     var gameplayActive = true {
         didSet {
             lastTime = nil
+            syncRain()
             if !gameplayActive { music.quiet(0.22) }
             if !gameplayActive { players.values.forEach { $0.stop() } }
             if !gameplayActive { removeAction(forKey: "popHapticTail") }
@@ -195,7 +233,7 @@ final class MainScene: SKScene {
     var onResults: ((Results) -> Void)?
 
     private enum Phase { case ready, flying, popping, over }
-    private var phase = Phase.ready
+    private var phase = Phase.ready { didSet { syncRain() } }
     var isWaitingToStart: Bool { phase == .ready }
     private let balloon = SKNode()
     private let message = SKSpriteNode()
@@ -220,7 +258,9 @@ final class MainScene: SKScene {
         rebuildFall()
         if let item = powers.pickup { token?.texture = pickupTexture(item) }
         balloonTextures.removeAll()
-        cloudShapes.forEach { $0.fillColor = FloatoonArt.cloud(dark).cgColor }
+        for (i, shape) in cloudShapes.enumerated() {
+            shape.fillColor = i == charged ? stormFill : FloatoonArt.cloud(dark).cgColor
+        }
         if let body = balloon.childNode(withName: "body") as? SKSpriteNode {
             body.texture = (powers.active == .black ? blackTexture : texture(for: style))
             (balloon.childNode(withName: "thread") as? SKShapeNode)?.strokeColor = threadColor
@@ -275,7 +315,31 @@ final class MainScene: SKScene {
             return special == .homing ? 0.9 : 1
         }
 
-        var crossingDuration: CGFloat { 5.6 / (1.10 * speedFactor) }
+        // Every launch enters from a side. Match visible edge-to-contact time
+        // for a centered balloon, excluding the two 40-point staging margins.
+        func visibleFraction(width: CGFloat, special: Special?) -> CGFloat {
+            let span = width + 80
+            let hit = Flight.rx + 12 * sizeScale(for: special)
+            let edge = 40 / span
+            let contact = 0.5 - hit / span
+            if self == .plane {
+                return timeFraction(for: contact) - timeFraction(for: edge)
+            }
+            return contact - edge
+        }
+
+        func crossingDuration(width: CGFloat, special: Special? = nil) -> CGFloat {
+            let reference: CGFloat = 390
+            let w = max(240, width)
+            let baseline = 5.6 / (1.10 * speedFactor)
+            let referenceFraction = visibleFraction(width: reference, special: special)
+            let fraction = visibleFraction(width: w, special: special)
+            // Regular flights include the art-specific vertical rise in their
+            // nominal path length. Looping planes use the straight span.
+            let rise = special == nil ? rise(1) : 0
+            let correction = hypot(1, rise / (w + 80)) / hypot(1, rise / (reference + 80))
+            return baseline * referenceFraction / fraction * correction
+        }
 
         // Horizontal progress is normalized to a full crossing. Planes shed
         // initial speed, then settle into a shallow, gently undulating glide.
@@ -362,13 +426,16 @@ final class MainScene: SKScene {
             default: return .bird
             }
         }
-        func speed(for distance: CGFloat) -> CGFloat {
-            let baseSpeed = distance * 1.10 / 5.6
+        func speed(width: CGFloat) -> CGFloat {
+            let hit = Flight.rx + 12 * base.sizeScale(for: self)
+            let scale = (max(240, width) / 2 - hit) / (390 / 2 - hit)
+            let baseSpeed = 470 * 1.10 / 5.6 * scale
             switch self {
+            case .loop: return (width + 80) / base.crossingDuration(width: width, special: self)
             case .eagle: return baseSpeed * 1.4
-            case .drone: return Flight.tapSpeed * 0.95
+            case .drone: return Flight.tapSpeed * 0.95 * scale
             case .homing: return baseSpeed * base.speedFactor * 1.10
-            default: return baseSpeed * base.speedFactor
+            case .bat: return baseSpeed
             }
         }
     }
@@ -446,8 +513,8 @@ final class MainScene: SKScene {
     // offsets for movement, clearance checks and mid-turn checkpoints.
     private struct BankedTurn: Codable {
         let start: CGFloat
-        let offsets: [CGPoint]
-        let exitVelocity: CGVector
+        var offsets: [CGPoint]
+        var exitVelocity: CGVector
 
         var end: CGFloat { start + CGFloat(offsets.count - 1) * Flight.dt }
 
@@ -536,7 +603,7 @@ final class MainScene: SKScene {
         guard time >= nextLaunchTime, time < event.end - 0.8, shots.count < type.limit else { return }
         nextLaunchTime = time + 0.2
         let distance = size.width + 80
-        let speed = type.speed(for: distance)
+        let speed = type.speed(width: size.width)
         let node = makeShot(type.base, colorIndex: 0, special: type)
         let target = flight.point
         for region in LaunchRegion.all.shuffled() {
@@ -572,8 +639,9 @@ final class MainScene: SKScene {
             if type == .loop {
                 shot.verticalTravel = travel
                 let latest = min(1.05, duration * Shot.fastFlightFraction - Shot.flipDuration)
-                guard latest >= 0.5 else { continue }
-                let start = CGFloat.random(in: 0.5...latest)
+                let earliest = min(0.5, 0.5 * 390 / size.width)
+                guard latest >= earliest else { continue }
+                let start = CGFloat.random(in: earliest...latest)
                 shot.flipStart = start
                 // Leave room for the full manoeuvre, including the backwards leg.
                 let fits = (0...32).allSatisfy { step in
@@ -624,11 +692,13 @@ final class MainScene: SKScene {
         let p = shot.node.position
         let dx = min(size.width - 28, max(28, target.x)) - p.x
         let dy = min(size.height - 18, max(18, target.y)) - p.y
-        let topSpeed = Special.drone.speed(for: size.width + 80)
+        // Preserve the tracking delay and acceleration profile on wider screens.
+        let topSpeed = Special.drone.speed(width: size.width)
+        let accelerationScale = topSpeed / Special.drone.speed(width: 390)
         let gain = min(5, topSpeed / max(0.001, hypot(dx, dy)))
         let changeX = gain * dx - guide.velocity.dx
         let changeY = gain * dy - guide.velocity.dy
-        let response = min(20, 1250 / max(0.001, hypot(changeX, changeY))) * Flight.dt
+        let response = min(20, 1250 * accelerationScale / max(0.001, hypot(changeX, changeY))) * Flight.dt
         guide.velocity.dx += changeX * response
         guide.velocity.dy += changeY * response
 
@@ -660,7 +730,7 @@ final class MainScene: SKScene {
             if guide.nextTurn == 1 && shot.age >= guide.nextTurn {
                 let original = guide.velocity
                 let bank = BankedTurn(age: shot.age, velocity: guide.velocity,
-                                     baseSpeed: type.speed(for: size.width + 80), from: p, to: target)
+                                     baseSpeed: type.speed(width: size.width), from: p, to: target)
                 guide.bank = bank
                 guide.velocity = bank.exitVelocity
                 shot.guidance = guide
@@ -1595,6 +1665,7 @@ final class MainScene: SKScene {
         let shots: [SavedShot]
         let rotation: Rotation?
         let clouds: [SavedCloud]
+        var nextStormAt: TimeInterval? = nil
     }
 
     private static let saveURL = URL.applicationSupportDirectory.appendingPathComponent("Floatoon-round-v1.json")
@@ -1632,7 +1703,8 @@ final class MainScene: SKScene {
         let state = Checkpoint(powers: powers, bounds: playfield, elapsed: elapsed, nextLife: nextLifeAt,
                                nextLaunch: nextLaunchTime, pacing: pacing, score: score, progress: savedProgress,
                                lifeCount: lives.count, color: 0, flight: savedFlight,
-                               cooldown: delays, shots: projectiles, rotation: rotation, clouds: clouds.map(\.state))
+                               cooldown: delays, shots: projectiles, rotation: rotation, clouds: clouds.map(\.state),
+                               nextStormAt: nextStormAt)
         do {
             try FileManager.default.createDirectory(at: Self.saveURL.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
@@ -1711,6 +1783,7 @@ final class MainScene: SKScene {
             pacing.endsAt += state.elapsed - Kind.firework.unlock
         }
         cooldown = state.cooldown
+        nextStormAt = state.nextStormAt ?? 0
         lastSave = state.elapsed
         for saved in state.shots where !failedFrenzy {
             // Older rounds can have overlapping regions or an early plane.
@@ -1750,7 +1823,7 @@ final class MainScene: SKScene {
                 verticalTravel: saved.verticalTravel ?? 0)
             if rotation.active?.type == .eagle, var guide = restored.guidance, guide.bank == nil {
                 guide.velocity = BankedTurn.velocity(at: atan2(guide.velocity.dy, guide.velocity.dx),
-                                                    baseSpeed: Special.eagle.speed(for: state.bounds.width + 80))
+                                                    baseSpeed: Special.eagle.speed(width: state.bounds.width))
                 restored.guidance = guide
             }
             // Recalculate legacy somersault positions with the current path.
@@ -1811,9 +1884,32 @@ final class MainScene: SKScene {
             let travel = shot.verticalTravel * sy
             let origin = CGPoint(x: shot.origin.x * sx,
                                  y: glideY - shot.kind.rise(u) - travel * shot.kind.progress(u))
+            // Retain progress through the flight when folding or resizing. Scale
+            // the saved bank and delayed samples too, without restarting turns.
+            var guide = shot.guidance
+            var timeScale: CGFloat = 1
+            if var g = guide, let type = rotation.active?.type {
+                let ratio = type.speed(width: size.width) / type.speed(width: old.width)
+                func velocity(_ v: CGVector) -> CGVector {
+                    let factor = ratio * hypot(v.dx, v.dy) / max(0.0001, hypot(v.dx * sx, v.dy * sy))
+                    return CGVector(dx: v.dx * sx * factor, dy: v.dy * sy * factor)
+                }
+                g.velocity = velocity(g.velocity)
+                g.trail = g.trail.map(scaled)
+                if var bank = g.bank {
+                    bank.offsets = bank.offsets.map { CGPoint(x: $0.x * ratio, y: $0.y * ratio) }
+                    bank.exitVelocity = velocity(bank.exitVelocity)
+                    g.bank = bank
+                }
+                guide = g
+            } else if shot.flipStart == nil {
+                let previous = shot.kind.crossingDuration(width: old.width)
+                let current = shot.kind.crossingDuration(width: size.width)
+                timeScale = sx * (old.width + 80) / (size.width + 80) * current / previous
+            }
             let resized = Shot(kind: shot.kind, node: shot.node, color: shot.color, target: scaled(shot.target),
                         entry: scaled(shot.entry), origin: origin, span: shot.span * sx,
-                        duration: shot.duration, flipStart: shot.flipStart, guidance: shot.guidance, age: shot.age,
+                        duration: shot.duration * timeScale, flipStart: shot.flipStart, guidance: guide, age: shot.age * timeScale,
                         nearMiss: shot.nearMiss, dodged: shot.dodged, awarded: shot.awarded,
                         verticalTravel: travel)
             if hasClearPath(resized) {
@@ -2282,6 +2378,7 @@ final class MainScene: SKScene {
 
     func playAgain() {
         guard phase == .over, gameplayActive else { return }
+        nextStormAt = 0
         prepare()
         launchBalloon(offset: .zero)
     }
@@ -2355,12 +2452,14 @@ final class MainScene: SKScene {
                 balloon.position = flight.point
                 deformBalloon(contact: CGPoint(x: 0, y: -1), impactSpeed: abs(incoming.dy))
             }
-            if lightningContact() {
-                endStrike()
-                if powers.active != .black {
-                    if powers.shield { powers.shield = false; refreshBalloon() }
-                    else { pop(); return }
-                }
+            if !lightningContact() {
+                shieldedContact = false
+            } else if powers.active != .black && !shieldedContact {
+                if powers.shield {
+                    powers.shield = false
+                    shieldedContact = true
+                    refreshBalloon()
+                } else { pop(); return }
             }
             collectPower(at: elapsedTime())
             if powers.active == .freeze {
@@ -2543,7 +2642,7 @@ final class MainScene: SKScene {
     private func launch(_ kind: Kind, at elapsed: TimeInterval) -> Bool {
         guard shots.count < shotLimit(at: elapsed) else { return false }
         let distance = size.width + 80
-        let baseDuration = kind.crossingDuration / pacing.launchSpeed(at: elapsed)
+        let baseDuration = kind.crossingDuration(width: size.width) / pacing.launchSpeed(at: elapsed)
         let occupied = shots.map { LaunchRegion(entry: $0.entry, height: size.height) }
         let regions = LaunchRegion.all.filter { $0.allows(kind) && !occupied.contains($0) }.shuffled()
         let edgeTime = kind.timeFraction(for: 40 / distance)
@@ -2928,7 +3027,14 @@ final class MainScene: SKScene {
                 if droneRespawn != nil { onDroneRespawn?(false) }
                 progress.lifeStart = elapsedTime()
                 droneRespawn = nil
-                showBalloon(at: popPoint)
+                var spawn = popPoint ?? CGPoint(x: size.width / 2, y: size.height * 0.61)
+                if let i = charged {
+                    let center = clouds[i].state.position
+                    if abs(spawn.x - center.x) < 120 && abs(spawn.y - center.y) < 110 {
+                        spawn.x = center.x < size.width / 2 ? size.width * 0.8 : size.width * 0.2
+                    }
+                }
+                showBalloon(at: spawn)
                 balloon.alpha = 0
                 balloon.run(.fadeAlpha(to: 0.8, duration: 0.22))
                 phase = .flying
@@ -3012,18 +3118,47 @@ final class MainScene: SKScene {
         CATransaction.commit()
     }
 
+    func disableStorms() { if charged != nil { endStrike() } }
+
     var weather = SkyConditions() {
         didSet {
-            if weather.fall != oldValue.fall { rebuildFall() }
-            if !weather.storms { endStrike() }
+            if !weather.storms { disableStorms() }
+            if weather.fall != oldValue.fall { rebuildFall(); syncRain() }
         }
     }
     private let precipitation = CAShapeLayer()
     private var drops: [CGPoint] = []
     private let bolt = CAShapeLayer()
+    private let lightningFlash = CAShapeLayer()
+    private var nextStormAt: TimeInterval = 0
+    private var stormHasEntered = false
+    private var doubleFlash = false
+
+    private struct LightningBurst {
+        let doubleFlash: Bool
+        let first = Double.random(in: 0.09...0.13)
+        let gap = Double.random(in: 0.065...0.14)
+        let second = Double.random(in: 0.21...0.32)
+        var age = 0.0
+        var duration: Double { doubleFlash ? first + gap + second : second }
+
+        var intensity: Float {
+            let initial = doubleFlash && age < first
+            let t = initial || !doubleFlash ? age : age - first - gap
+            guard t >= 0 else { return 0 }
+            let length = initial ? first : second
+            let hold = initial ? 0.035 : 0.055
+            let fade = max(0, min(1, (length - t) / (length - hold)))
+            return Float(fade * fade)
+        }
+    }
+    private var flashes: LightningBurst?
     private var charged: Int?
-    private var stormClock = 4.0
-    private var striking = false
+    private var stormFill: CGColor {
+        UIColor(white: darkAppearance ? 0.33 : 0.72, alpha: 1).cgColor
+    }
+    private var stormClock = 0.0
+    private var shieldedContact = false
 
     private func rebuildFall() {
         precipitation.removeFromSuperlayer()
@@ -3047,13 +3182,15 @@ final class MainScene: SKScene {
             cloudShapes[i].strokeColor = nil
         }
         bolt.removeFromSuperlayer()
+        lightningFlash.removeFromSuperlayer()
+        flashes = nil
         charged = nil
-        striking = false
-        stormClock = .random(in: 5...11)
+        shieldedContact = false
+        stormClock = 0
     }
 
     private func lightningContact() -> Bool {
-        guard striking, let i = charged else { return false }
+        guard let i = charged else { return false }
         let cloud = clouds[i].state
         let dx = flight.point.x - cloud.position.x
         let dy = flight.point.y - cloud.position.y
@@ -3089,16 +3226,34 @@ final class MainScene: SKScene {
             }
             precipitation.path = path
         }
-        guard weather.storms, phase == .flying else {
-            if charged != nil { endStrike() }
-            return
-        }
-        stormClock -= dt
-        if charged == nil && stormClock <= 0 {
-            let candidates = clouds.indices.filter { (80...max(80, size.width - 35)).contains(clouds[$0].state.position.x) }
-            guard let i = candidates.randomElement() else { stormClock = 1; return }
+        if charged == nil && weather.storms {
+            guard phase == .flying, elapsedTime() >= nextStormAt else { return }
+            // Only assign a storm while the entire cloud is beyond the right edge.
+            let candidates = clouds.indices.filter { index in
+                let cloud = clouds[index]
+                return cloud.respawnIn == nil &&
+                    cloud.state.position.x - 50 * abs(cloud.state.xScale) >= size.width
+            }
+            guard let i = candidates.randomElement() else { return }
             charged = i
-            stormClock = 3
+            stormHasEntered = false
+            doubleFlash = Bool.random()
+            stormClock = .random(in: 0.35...1.1)
+            let shape = cloudShapes[i]
+            shape.fillColor = stormFill
+            shape.strokeColor = FloatoonArt.ui(0xB0B5BC).cgColor
+            shape.lineWidth = 2.5
+            lightningFlash.path = Self.cloudPath
+            lightningFlash.fillColor = UIColor.white.cgColor
+            lightningFlash.strokeColor = UIColor.white.cgColor
+            lightningFlash.lineWidth = 2
+            lightningFlash.shadowColor = UIColor.white.cgColor
+            lightningFlash.shadowOffset = .zero
+            lightningFlash.shadowRadius = 6
+            lightningFlash.shadowOpacity = 1
+            lightningFlash.opacity = 0
+            bolt.opacity = 0
+            shape.addSublayer(lightningFlash)
             let path = CGMutablePath()
             path.addLines(between: [CGPoint(x: 1,y: 11), CGPoint(x: -10,y: -4), CGPoint(x: -2,y: -4),
                                     CGPoint(x: -7,y: -25), CGPoint(x: 12,y: -1), CGPoint(x: 4,y: -1), CGPoint(x: 10,y: 11)])
@@ -3109,18 +3264,34 @@ final class MainScene: SKScene {
             cloudShapes[i].addSublayer(bolt)
         }
         guard let i = charged else { return }
-        if stormClock <= 0 { endStrike(); return }
-        striking = stormClock <= 1.8
-        let shape = cloudShapes[i]
-        shape.opacity = 1
-        shape.strokeColor = FloatoonArt.ui(0xFFCC53).cgColor
-        shape.lineWidth = striking ? 2.5 : 1
-        shape.fillColor = FloatoonArt.ui(striking ? 0x625678 : 0x718097).cgColor
-        bolt.opacity = striking ? 1 : 0.45
-        if striking && !UIAccessibility.isReduceMotionEnabled {
-            let flash = CGFloat(pow(max(0, cos(stormClock * 9)), 4))
-            shape.fillColor = UIColor(red: 0.38 + 0.53 * flash, green: 0.34 + 0.49 * flash,
-                                      blue: 0.47 + 0.17 * flash, alpha: 1).cgColor
+        cloudShapes[i].opacity = 1
+        // Count from the visible edge, not the earlier offscreen selection.
+        if !stormHasEntered {
+            let cloud = clouds[i].state
+            let bounds = Self.cloudPath.boundingBoxOfPath
+            let left = min(bounds.minX * cloud.xScale, bounds.maxX * cloud.xScale)
+            guard cloud.position.x + left <= size.width else { return }
+            stormHasEntered = true
+            nextStormAt = elapsedTime() + 90
+        }
+        guard clouds[i].state.position.x <= size.width else { return }
+        stormClock -= dt
+        // The cloud remains hazardous even between visible strikes.
+        if stormClock <= 0 {
+            let burst = LightningBurst(doubleFlash: doubleFlash)
+            flashes = burst
+            stormClock = burst.duration + .random(in: 1.4...4.2)
+        }
+        guard var burst = flashes else { return }
+        let reduced = UIAccessibility.isReduceMotionEnabled
+        let intensity = burst.intensity
+        bolt.opacity = reduced ? Float(min(1, max(0, (burst.duration - burst.age) / 0.15))) : intensity
+        lightningFlash.opacity = reduced ? 0 : intensity
+        if burst.age >= burst.duration {
+            flashes = nil
+        } else {
+            burst.age += dt
+            flashes = burst
         }
     }
 
@@ -3135,6 +3306,7 @@ final class MainScene: SKScene {
             let nextX = clouds[index].state.position.x - clouds[index].state.speed * delta
             clouds[index].state.position.x = max(-margin, nextX)
             if nextX <= -margin {
+                if charged == index { endStrike() }
                 clouds[index].respawnIn = .random(in: 2...7)
             }
         }

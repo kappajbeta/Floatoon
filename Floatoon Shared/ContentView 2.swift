@@ -74,6 +74,7 @@ enum FloatoonArt {
                 blue: CGFloat(hex & 255) / 255, alpha: 1)
     }
 
+    static let snowSky = ui(0xC9CDD2)
     static func sky(_ dark: Bool) -> UIColor { ui(dark ? 0x162538 : 0xCBE8F1) }
     static func cloud(_ dark: Bool) -> UIColor { ui(dark ? 0x30435A : 0xF2F3E9) }
     static func ink(_ dark: Bool) -> UIColor { ui(dark ? 0xF3EFE7 : 0x202D51) }
@@ -375,6 +376,9 @@ private struct GameplayLayer: UIViewRepresentable {
 }
 
 private struct SkyView: UIViewRepresentable {
+    let snowing: Bool
+    final class Coordinator { var lastSnow: Bool? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
     let scene: MainScene
     @Environment(\.colorScheme) private var scheme
 
@@ -388,7 +392,17 @@ private struct SkyView: UIViewRepresentable {
 
     func updateUIView(_ view: UIView, context: Context) {
         let dark = scheme == .dark
-        view.backgroundColor = FloatoonArt.sky(dark)
+        let snowingInLight = snowing && !dark
+        let color = snowingInLight ? FloatoonArt.snowSky : FloatoonArt.sky(dark)
+        let previous = context.coordinator.lastSnow
+        context.coordinator.lastSnow = snowingInLight
+        if let previous, previous != snowingInLight, !dark, !scene.isWaitingToStart, !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 1.5, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
+                view.backgroundColor = color
+            }
+        } else if view.backgroundColor != color {
+            view.backgroundColor = color
+        }
         scene.setDarkAppearance(dark)
     }
 }
@@ -485,7 +499,7 @@ private struct PlayView<Controls: View>: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            SkyView(scene: scene)
+            SkyView(snowing: localSky.conditions.fall == .snow, scene: scene)
                 .allowsHitTesting(false)
                 .ignoresSafeArea()
                 .onAppear {
@@ -606,6 +620,7 @@ private struct PlayView<Controls: View>: View {
                 .padding([.top, .trailing], 12)
             }
         }
+        .onChange(of: localSky.enabled) { _, enabled in if !enabled { scene.disableStorms() } }
         .onChange(of: localSky.conditions, initial: true) { _, value in scene.weather = value }
         .onChange(of: musicEnabled, initial: true) { _, enabled in scene.musicEnabled = enabled }
         .onChange(of: effectsEnabled, initial: true) { _, enabled in scene.effectsEnabled = enabled }
@@ -721,7 +736,7 @@ private struct PlayView<Controls: View>: View {
                 Group {
                     switch panel {
                     case .settings:
-                        AudioSettings(close: closePanel)
+                        GameSettings(close: closePanel)
                     case .balloons:
                         BalloonCollection(close: closePanel)
                     }
@@ -1206,8 +1221,8 @@ private struct AudioSwitch: ToggleStyle {
     }
 }
 
-private struct AudioSettings: View {
-    @AppStorage(GameAppearance.key) private var appearance = GameAppearance.system
+private struct GameSettings: View {
+    @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var sky: LocalSky
     let close: () -> Void
     @AppStorage(AudioPreference.music) private var music = true
@@ -1216,37 +1231,53 @@ private struct AudioSettings: View {
     private var card: some View {
         VStack(spacing: 18) {
             Text("Settings").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-            VStack(spacing: 6) {
-                Toggle(isOn: $music) { Label("Background Music", systemImage: "music.note") }
-                Divider()
-                Toggle(isOn: $effects) { Label("Sound Effects", systemImage: "speaker.wave.2.fill") }
-                Divider()
-                Toggle(isOn: Binding(get: { sky.enabled }, set: sky.setEnabled)) {
-                    Label("Local Weather", systemImage: "cloud.sun.fill")
-                }
-                if !sky.enabled {
+            VStack(spacing: 14) {
+                VStack(spacing: 2) {
+                    Toggle(isOn: $music) { Label("Background Music", systemImage: "music.note") }
                     Divider()
-                    HStack {
-                        Label("Appearance", systemImage: "circle.lefthalf.filled")
-                        Spacer()
-                        Picker("Appearance", selection: $appearance) {
-                            ForEach(GameAppearance.allCases, id: \.self) { mode in
+                    Toggle(isOn: $effects) { Label("Sound Effects", systemImage: "speaker.wave.2.fill") }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 4)
+                .background(HUD.ink(scheme).opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
+
+                VStack(spacing: 2) {
+                    Menu {
+                        Picker("Appearance", selection: Binding(get: { sky.appearance }, set: sky.setAppearance)) {
+                            ForEach(GameAppearance.available, id: \.self) { mode in
                                 Text(mode.rawValue).tag(mode)
                             }
                         }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .tint(.primary)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Label("Appearance", systemImage: "circle.lefthalf.filled")
+                            Spacer(minLength: 0)
+                            Text(sky.appearance.rawValue).font(.subheadline)
+                            Image(systemName: "chevron.up.chevron.down").font(.caption2.bold())
+                        }
+                        .foregroundStyle(HUD.ink(scheme))
+                        .frame(minHeight: 48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if GameFeatures.localConditions {
+                        Divider()
+                        Toggle(isOn: Binding(get: { sky.enabled }, set: sky.setEnabled)) {
+                            Label("Local Conditions", systemImage: "cloud.sun.fill")
+                        }
                     }
                 }
-                if !sky.status.isEmpty {
-                    Text(sky.status).font(.footnote)
-                    if !sky.enabled, let url = URL(string: UIApplication.openSettingsURLString) {
-                        Link("Open Settings", destination: url)
+                .padding(.horizontal, 12).padding(.vertical, 4)
+                .background(HUD.ink(scheme).opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
+                if GameFeatures.localConditions {
+                    if !sky.status.isEmpty {
+                        Text(sky.status).font(.footnote)
+                        if !sky.enabled, let url = URL(string: UIApplication.openSettingsURLString) {
+                            Link("Open Settings", destination: url)
+                        }
                     }
+                    Link("Weather data by Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
+                        .font(.caption)
                 }
-                Link("Weather data by Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
-                    .font(.caption)
             }
             .font(.headline)
             .toggleStyle(AudioSwitch())
